@@ -1221,10 +1221,22 @@ class GodotSDK {
 
   createRewardedAd(adId, callback) {
     try {
-      if (this._rewardedAd) { try { this._rewardedAd.destroy(); } catch (_) {} }
       if (!_api.createRewardedVideoAd) { if (callback) callback(false, "createRewardedVideoAd not supported"); return; }
-      this._rewardedAd = _api.createRewardedVideoAd({ adUnitId: adId });
-      this._rewardedAd.onError((err) => console.warn("[SDK] RewardedAd error:", _fmtErr(err)));
+      // WeChat returns a global singleton from createRewardedVideoAd. Destroying
+      // it before creating again hands back the destroyed instance, and show()
+      // then fails with "video-ad has been destroyed" (#12). Reuse the current
+      // ad for the same unit, and only destroy an old ad the host replaced.
+      if (this._rewardedAd && this._rewardedAdUnitId === adId) {
+        if (callback) callback(true, "");
+        return;
+      }
+      const ad = _api.createRewardedVideoAd({ adUnitId: adId });
+      if (!ad) throw new Error("createRewardedVideoAd returned no ad");
+      const previous = this._rewardedAd;
+      if (previous && previous !== ad) { try { previous.destroy(); } catch (_) {} }
+      if (ad !== previous) ad.onError((err) => console.warn("[SDK] RewardedAd error:", _fmtErr(err)));
+      this._rewardedAd = ad;
+      this._rewardedAdUnitId = adId;
       if (callback) callback(true, "");
     } catch (e) { console.warn("[SDK] createRewardedAd:", _fmtErr(e)); if (callback) callback(false, _fmtErr(e)); }
   }

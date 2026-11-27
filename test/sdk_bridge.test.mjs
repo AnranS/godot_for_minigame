@@ -1081,6 +1081,78 @@ async function testPageManagerListenerBeforeLoad() {
   assert.deepEqual(events, [["close", JSON.stringify({ from: "club" })]]);
 }
 
+async function testRewardedAdReusesHostSingleton() {
+  // WeChat's createRewardedVideoAd returns one global instance; once destroyed,
+  // it stays destroyed even when createRewardedVideoAd hands it back (#12).
+  const calls = [];
+  const makeAd = (unit) => {
+    let destroyed = false;
+    let closeListeners = [];
+    return {
+      unit,
+      onError() { calls.push(["onError", unit]); },
+      onClose(listener) { closeListeners.push(listener); },
+      offClose(listener) { closeListeners = closeListeners.filter((item) => item !== listener); },
+      load() { return destroyed ? Promise.reject({ errMsg: "video-ad has been destroyed" }) : Promise.resolve(); },
+      show() {
+        if (destroyed) return Promise.reject({ errMsg: "video-ad has been destroyed" });
+        calls.push(["show", unit]);
+        queueMicrotask(() => closeListeners.slice().forEach((listener) => listener({ isEnded: true })));
+        return Promise.resolve();
+      },
+      destroy() { destroyed = true; calls.push(["destroy", unit]); },
+    };
+  };
+  const singleton = makeAd("singleton");
+  const { GodotSDK } = await loadSdkWithApi({
+    createRewardedVideoAd({ adUnitId }) {
+      calls.push(["createRewardedVideoAd", adUnitId]);
+      return singleton;
+    },
+  });
+  const sdk = new GodotSDK();
+  const created = [];
+  const showRound = () => new Promise((resolve) => sdk.showRewardedAd((...args) => resolve(args)));
+
+  sdk.createRewardedAd("adunit-1", (...args) => created.push(args));
+  assert.deepEqual(await showRound(), [true, ""]);
+  sdk.createRewardedAd("adunit-1", (...args) => created.push(args));
+  assert.deepEqual(await showRound(), [true, ""], "a repeated create must not destroy the singleton");
+  sdk.createRewardedAd("adunit-2", (...args) => created.push(args));
+  assert.deepEqual(await showRound(), [true, ""], "a new unit returning the same singleton must stay usable");
+
+  assert.deepEqual(created, [[true, ""], [true, ""], [true, ""]]);
+  assert.deepEqual(calls, [
+    ["createRewardedVideoAd", "adunit-1"],
+    ["onError", "singleton"],
+    ["show", "singleton"],
+    ["show", "singleton"],
+    ["createRewardedVideoAd", "adunit-2"],
+    ["show", "singleton"],
+  ]);
+
+  // Hosts that return a fresh instance per unit still release the old one.
+  calls.length = 0;
+  const { GodotSDK: FreshSDK } = await loadSdkWithApi({
+    createRewardedVideoAd({ adUnitId }) {
+      calls.push(["createRewardedVideoAd", adUnitId]);
+      return makeAd(adUnitId);
+    },
+  });
+  const fresh = new FreshSDK();
+  fresh.createRewardedAd("adunit-1", () => {});
+  fresh.createRewardedAd("adunit-2", () => {});
+  assert.deepEqual(await new Promise((resolve) => fresh.showRewardedAd((...args) => resolve(args))), [true, ""]);
+  assert.deepEqual(calls, [
+    ["createRewardedVideoAd", "adunit-1"],
+    ["onError", "adunit-1"],
+    ["createRewardedVideoAd", "adunit-2"],
+    ["destroy", "adunit-1"],
+    ["onError", "adunit-2"],
+    ["show", "adunit-2"],
+  ]);
+}
+
 async function testPageManagerWrappers() {
   const calls = [];
   const listenersByInstance = [];
@@ -4405,6 +4477,7 @@ await testPageManagerListenerBeforeLoad();
 await testPageManagerRejectionsPreserveHostErrorDetails();
 await testPageManagerDestroyCancelsPendingOperations();
 await testPageManagerReportsUnsupportedHosts();
+await testRewardedAdReusesHostSingleton();
 await testDebugLoggingWrappers();
 await testAccountInfoWrapper();
 await testRuntimeCapabilityWrappers();
