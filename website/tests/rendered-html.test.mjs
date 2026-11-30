@@ -17,6 +17,7 @@ test("exports a complete static homepage", async () => {
   assert.match(html, /subpackages/);
   assert.match(html, /MiniGameSDK/);
   assert.match(html, /href="(?:\/godot_for_minigame)?\/api\/"/);
+  assert.match(html, /href="(?:\/godot_for_minigame)?\/changelog\/"/);
   assert.match(html, /og\.png/);
   assert.match(html, /douyin\.svg/);
   assert.match(html, /tiktok\.svg/);
@@ -105,6 +106,32 @@ test("exports the integration guide with the compatibility overview", async () =
   }
   assert.match(html, /14d19694e0c88a3f9e82d899a0400f27a24c176e/);
   assert.match(html, /43\.4\.0/);
+});
+
+test("exports the changelog page with v0.3.4 benchmark tables", async () => {
+  const html = await readFile(new URL("../dist/client/changelog/index.html", import.meta.url), "utf8");
+
+  assert.match(html, /更新日志与性能 Benchmark/);
+  assert.match(html, new RegExp(`v${versionPattern}`));
+  for (const id of [
+    "v0-3-4",
+    "bench-wechat",
+    "bench-douyin",
+    "bench-export",
+    "bench-runtime",
+    "bench-method",
+    "v0-3-3",
+    "v0-3-2",
+    "v0-3-1",
+    "v0-3-0",
+    "earlier",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`), `changelog section ${id}`);
+  }
+  assert.match(html, /-52\.2%/);
+  assert.match(html, /-99\.98%/);
+  assert.match(html, /-34\.3%/);
+  assert.match(html, /66e8a1e2bd0992e96da2fa81b3d335c1be92243cbd14dae65182634355573e9b/);
 });
 
 test("keeps required deployment and brand assets", async () => {

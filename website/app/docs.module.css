@@ -470,6 +470,103 @@
   font-weight: 650;
 }
 
+.delta {
+  color: #4cd98a !important;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.releaseHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: -4px 0 18px;
+}
+
+.releaseTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid rgba(100, 181, 246, 0.32);
+  border-radius: 999px;
+  background: rgba(71, 140, 191, 0.14);
+  color: #b7dcfb !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  text-decoration: none !important;
+}
+
+.releaseTag:hover {
+  border-color: rgba(100, 181, 246, 0.65);
+  background: rgba(71, 140, 191, 0.24);
+}
+
+.releaseLatest {
+  padding: 3px 9px;
+  border: 1px solid rgba(76, 217, 138, 0.36);
+  border-radius: 999px;
+  background: rgba(76, 217, 138, 0.12);
+  color: #6ce8a3;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.releaseDate {
+  color: #74859a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.metricGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 10px 0 26px;
+}
+
+.metricCard {
+  padding: 16px 16px 15px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  background: linear-gradient(155deg, rgba(76, 217, 138, 0.07), rgba(71, 140, 191, 0.04) 55%, rgba(255, 255, 255, 0.015));
+}
+
+.metricCard strong {
+  display: block;
+  color: #5ee39b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px;
+  line-height: 1.15;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+}
+
+.metricCard span {
+  display: block;
+  margin-top: 6px;
+  color: #eef3f9;
+  font-size: 13.5px;
+  font-weight: 650;
+}
+
+.metricCard small {
+  display: block;
+  margin-top: 4px;
+  color: #8a99ad;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .content .flow {
   padding-left: 0;
   list-style: none;
@@ -647,9 +744,16 @@
   .figurePair {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .metricGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 720px) {
+  .metricGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .headerNav {
     display: none;
   }

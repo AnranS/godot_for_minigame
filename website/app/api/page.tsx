@@ -426,6 +426,7 @@ export default function ApiReference() {
           <nav aria-label="API 页面导航">
             <a href={sitePath("/quick-start/")}>快速开始</a>
             <a href={sitePath("/guide/")}>接入指引</a>
+            <a href={sitePath("/changelog/")}>更新日志</a>
             <a href="#overview">快速使用</a>
             <a href="#reference">API 索引</a>
             <a href={GUIDE} target="_blank" rel="noreferrer">指南 ↗</a>
@@ -610,7 +611,7 @@ export default function ApiReference() {
           <strong>Godot <b>Mini Game</b></strong>
         </a>
         <p>API 数据在每次官网构建时从 MiniGameSDK.gd 自动生成。</p>
-        <nav><a href={sitePath("/")}>官网</a><a href={GUIDE}>指南</a><a href={sitePath("/#sponsor")}>支持作者</a><a href={REPO}>GitHub</a></nav>
+        <nav><a href={sitePath("/")}>官网</a><a href={sitePath("/changelog/")}>更新日志</a><a href={GUIDE}>指南</a><a href={sitePath("/#sponsor")}>支持作者</a><a href={REPO}>GitHub</a></nav>
       </footer>
     </main>
   );

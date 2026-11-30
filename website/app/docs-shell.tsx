@@ -18,11 +18,12 @@ export const certifiedTemplates = releaseData.certified.map((row) => ({
   releaseUrl: "releaseTag" in row.template ? `${REPO}/releases/tag/${row.template.releaseTag}` : RELEASE,
 }));
 
-type DocsPage = "quick-start" | "guide";
+type DocsPage = "quick-start" | "guide" | "changelog";
 
 const pages: { id: DocsPage; href: string; label: string }[] = [
   { id: "quick-start", href: "/quick-start/", label: "快速开始" },
   { id: "guide", href: "/guide/", label: "接入指引" },
+  { id: "changelog", href: "/changelog/", label: "更新日志" },
 ];
 
 export function DocsShell({
@@ -94,6 +95,7 @@ export function DocsShell({
         <nav>
           <a href={sitePath("/quick-start/")}>快速开始</a>
           <a href={sitePath("/guide/")}>接入指引</a>
+          <a href={sitePath("/changelog/")}>更新日志</a>
           <a href={sitePath("/api/")}>API</a>
           <a href={sitePath("/#sponsor")}>支持作者</a>
           <a href={`${REPO}/issues`} target="_blank" rel="noreferrer">Issues</a>

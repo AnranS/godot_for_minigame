@@ -38,7 +38,7 @@ const platformIcons = [
 
 const copy = {
   zh: {
-    nav: ["核心优势", "版本支持", "SDK 能力", "API 参考", "快速开始", "接入指引"],
+    nav: ["核心优势", "版本支持", "SDK 能力", "API 参考", "快速开始", "接入指引", "更新日志"],
     language: "EN",
     menu: "打开导航",
     badgeTag: "新",
@@ -165,7 +165,7 @@ const copy = {
     notAffiliated: "非 Godot 官方关联项目",
   },
   en: {
-    nav: ["Highlights", "Versions", "SDK", "API Reference", "Quick Start", "Guide"],
+    nav: ["Highlights", "Versions", "SDK", "API Reference", "Quick Start", "Guide", "Changelog"],
     language: "中文",
     menu: "Open navigation",
     badgeTag: "New",
@@ -400,6 +400,7 @@ export default function Home() {
             <a href={sitePath("/api/")} onClick={closeMenu}>{t.nav[3]}</a>
             <a href={sitePath("/quick-start/")} onClick={closeMenu}>{t.nav[4]}</a>
             <a href={sitePath("/guide/")} onClick={closeMenu}>{t.nav[5]}</a>
+            <a href={sitePath("/changelog/")} onClick={closeMenu}>{t.nav[6]}</a>
           </nav>
 
           <div className="nav-actions">
@@ -745,7 +746,7 @@ export default function Home() {
       <footer>
         <div className="container footer-main">
           <div><a className="brand" href="#top"><span className="brand-mark"><img src={asset("/godot.svg")} alt="" /></span><span>Godot <b>Mini Game</b></span></a><p>{t.footer}</p></div>
-          <nav aria-label="Footer navigation"><a href={sitePath("/quick-start/")}>{t.nav[4]}</a><a href={sitePath("/guide/")}>{t.nav[5]}</a><a href={sitePath("/api/")}>API</a><a href="#sponsor">{t.sponsorNav}</a><a href={REPO} target="_blank" rel="noreferrer">GitHub</a><a href={RELEASE} target="_blank" rel="noreferrer">Releases</a><a href={docsLink} target="_blank" rel="noreferrer">Docs</a><a href={`${REPO}/issues`} target="_blank" rel="noreferrer">Issues</a></nav>
+          <nav aria-label="Footer navigation"><a href={sitePath("/quick-start/")}>{t.nav[4]}</a><a href={sitePath("/guide/")}>{t.nav[5]}</a><a href={sitePath("/changelog/")}>{t.nav[6]}</a><a href={sitePath("/api/")}>API</a><a href="#sponsor">{t.sponsorNav}</a><a href={REPO} target="_blank" rel="noreferrer">GitHub</a><a href={RELEASE} target="_blank" rel="noreferrer">Releases</a><a href={docsLink} target="_blank" rel="noreferrer">Docs</a><a href={`${REPO}/issues`} target="_blank" rel="noreferrer">Issues</a></nav>
         </div>
         <div className="container footer-bottom"><span>© 2026 {t.copyright}</span><span>{t.notAffiliated}</span></div>
       </footer>
