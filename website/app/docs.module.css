@@ -178,6 +178,9 @@
   position: sticky;
   top: 104px;
   align-self: start;
+  max-height: calc(100vh - 128px);
+  overflow-y: auto;
+  padding-left: 1px;
 }
 
 .toc p {
@@ -216,8 +219,11 @@
   max-width: 860px;
 }
 
-.content section {
+.content [id] {
   scroll-margin-top: 96px;
+}
+
+.content section {
   padding-bottom: 44px;
   margin-bottom: 44px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
@@ -727,6 +733,9 @@
 
   .toc {
     position: static;
+    max-height: none;
+    overflow-y: visible;
+    padding-left: 0;
   }
 
   .toc ol {

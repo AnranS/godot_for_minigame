@@ -134,6 +134,29 @@ test("exports the changelog page with v0.3.4 benchmark tables", async () => {
   assert.match(html, /66e8a1e2bd0992e96da2fa81b3d335c1be92243cbd14dae65182634355573e9b/);
 });
 
+test("guards same-document hash popstate and keeps every docs TOC target valid", async () => {
+  for (const page of ["changelog", "quick-start", "guide"]) {
+    const html = await readFile(new URL(`../dist/client/${page}/index.html`, import.meta.url), "utf8");
+    const tocMatch = html.match(/<aside[^>]*aria-label="本页目录"[^>]*>([\s\S]*?)<\/aside>/);
+    assert.ok(tocMatch, `${page} should render a TOC aside`);
+    const tocHrefs = [...tocMatch[1].matchAll(/href="#([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(tocHrefs.length >= 6, `${page} should have TOC anchor links`);
+    for (const id of tocHrefs) {
+      assert.match(html, new RegExp(`id="${id}"`), `${page} TOC link #${id} must match an element id`);
+    }
+  }
+
+  const changelogHtml = await readFile(new URL("../dist/client/changelog/index.html", import.meta.url), "utf8");
+  const entryMatch = changelogHtml.match(/import\("(?:\/godot_for_minigame)?\/(assets\/index-[^"]+\.js)"\)/);
+  assert.ok(entryMatch, "changelog HTML should load the client entry bundle");
+  const clientEntry = await readFile(new URL(`../dist/client/${entryMatch[1]}`, import.meta.url), "utf8");
+  assert.match(
+    clientEntry,
+    /addEventListener\([`"']popstate[`"'],[^{]+\{let [a-zA-Z_$][\w$]*=window\.location\.pathname\+window\.location\.search;if\(/,
+    "client entry must short-circuit same-document hash popstate instead of fetching .rsc"
+  );
+});
+
 test("keeps required deployment and brand assets", async () => {
   await Promise.all([
     access(new URL(".openai/hosting.json", root)),
