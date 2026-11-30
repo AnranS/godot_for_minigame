@@ -166,6 +166,12 @@ async function testMixedProvidersHaveStablePrecedence() {
   assert.equal(byteDanceOnly.PlatformRuntime.platform, "tiktok");
   assert.equal(byteDanceOnly.PlatformRuntime.api, tiktokApi);
 
+  // Douyin DevTools and runtime expose a `wx` compatibility alias alongside `tt`.
+  // Automatic detection must choose Douyin (`tt`) over the `wx` shim.
+  const douyinWithWxAlias = await loadRuntime({ wxApi, ttApi });
+  assert.equal(douyinWithWxAlias.PlatformRuntime.platform, "douyin");
+  assert.equal(douyinWithWxAlias.PlatformRuntime.api, ttApi);
+
   const explicit = await loadRuntime({
     wxApi,
     ttApi,
@@ -248,6 +254,32 @@ async function testForeignCachedRuntimeIsRejected() {
   assert.equal(globalThis.__godotMiniGamePlatformRuntime, PlatformRuntime);
 }
 
+async function testSystemInfoAndFileSystemManagerCaching() {
+  let infoCalls = 0;
+  let fsCalls = 0;
+  const fsInstance = { readFile() {} };
+  const { PlatformRuntime } = await loadRuntime({
+    wxApi: {
+      getWindowInfo() { infoCalls += 1; return { windowWidth: 320 + infoCalls, pixelRatio: 2 }; },
+      getFileSystemManager() { fsCalls += 1; return fsInstance; },
+    },
+  });
+
+  const first = PlatformRuntime.getSystemInfo();
+  const second = PlatformRuntime.getSystemInfo();
+  assert.equal(first, second, "getSystemInfo must return cached object between resizes");
+  assert.equal(infoCalls, 1);
+
+  PlatformRuntime.invalidateSystemInfo();
+  const refreshed = PlatformRuntime.getSystemInfo();
+  assert.equal(infoCalls, 2);
+  assert.equal(refreshed.windowWidth, 322);
+
+  assert.equal(PlatformRuntime.getFileSystemManager(), fsInstance);
+  assert.equal(PlatformRuntime.getFileSystemManager(), fsInstance);
+  assert.equal(fsCalls, 1, "getFileSystemManager must cache the host singleton");
+}
+
 await testWxOnlyDetection();
 await testTtOnlyDetection();
 await testTiktokOnlyDetection();
@@ -260,5 +292,6 @@ await testNativeWebAssemblySelectionSupportsBothByteDanceIdentities();
 await testCapabilityFailureListsEveryMissingRequirement();
 await testSystemInfoSupportsEitherPlatformApi();
 await testForeignCachedRuntimeIsRejected();
+await testSystemInfoAndFileSystemManagerCaching();
 
 console.log("platform_runtime.test.mjs: ok");

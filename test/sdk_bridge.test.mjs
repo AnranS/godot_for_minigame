@@ -493,7 +493,8 @@ async function testFileSystemWritePathsStillWorkOnWeChatAndDouyin() {
       },
     });
     assert.equal(await sdk.syncfs(), true, platform);
-    assert.equal(managerCalls, 4, `${platform} manager calls must remain enabled`);
+    // fileSystemCall + callApi("getFileSystemManager") + cached persistent singleton
+    assert.equal(managerCalls, 3, `${platform} manager calls must remain enabled`);
     assert.equal(writeCalls, 3, `${platform} writes must remain enabled`);
     assert.equal(accessCalls, 2, `${platform} persistent directory checks must remain enabled`);
     assert.equal(engineWritebackCalls, 1, `${platform} sync must remain enabled`);

@@ -17,8 +17,14 @@ const _api = PlatformRuntime.requireCapabilities(
   "adapter",
 );
 const _global = PlatformRuntime.global;
-console.log("[Adapter] ▶ 初始化适配层, platform:", PlatformRuntime.platform);
-console.log("[Adapter] GameGlobal.canvas 存在:", !!_global.canvas, "类型:", typeof _global.canvas);
+const _DEBUG = !!_global.__godotDebug;
+function _debugLog(...args) {
+  if (_DEBUG) console.log(...args);
+}
+const _NOOP = () => {};
+const _EMPTY_ARRAY_FN = () => [];
+_debugLog("[Adapter] ▶ 初始化适配层, platform:", PlatformRuntime.platform);
+_debugLog("[Adapter] GameGlobal.canvas 存在:", !!_global.canvas, "类型:", typeof _global.canvas);
 
 // ── Canvas ────────────────────────────────────────────────────────
 // Use the runtime's pre-created canvas if available (this is the one the loader
@@ -29,8 +35,14 @@ const _winInfo = PlatformRuntime.getSystemInfo();
 // The backing store uses host DPR for sharp rendering, and Godot maps input
 // into it using the ratio of the backing size to the logical canvas bounds.
 // Godot uses window.devicePixelRatio for its own canvas sizing when HiDPI is enabled.
+// Projects may set GameGlobal.__godotMaxDpr (e.g. 2) before importing adapter.js
+// to cap GPU fill-rate and framebuffer memory on 3x+ screens.
 const _reportedDpr = Number(_winInfo.pixelRatio ?? _winInfo.devicePixelRatio ?? 1);
-const _dpr = Number.isFinite(_reportedDpr) && _reportedDpr > 0 ? _reportedDpr : 1;
+const _rawDpr = Number.isFinite(_reportedDpr) && _reportedDpr > 0 ? _reportedDpr : 1;
+const _configuredMaxDpr = Number(_global.__godotMaxDpr);
+const _dpr = Number.isFinite(_configuredMaxDpr) && _configuredMaxDpr > 0
+  ? Math.min(_rawDpr, _configuredMaxDpr)
+  : _rawDpr;
 let _viewportWidth = Number(_winInfo.windowWidth || _winInfo.screenWidth || _mainCanvas.width || 1);
 let _viewportHeight = Number(_winInfo.windowHeight || _winInfo.screenHeight || _mainCanvas.height || 1);
 
@@ -90,7 +102,7 @@ const _origGetContext = _mainCanvas.getContext.bind(_mainCanvas);
 const _wrappedGetContext = function (type, attrs) {
   const cached = _ctxCache.has(type);
   const ctx = _getCachedContext(_origGetContext, _ctxCache, type, attrs);
-  console.log("[Adapter] getContext('" + type + "') → " + (cached ? "返回缓存" : ctx ? "成功" : "失败(null)"));
+  _debugLog("[Adapter] getContext('" + type + "') → " + (cached ? "返回缓存" : ctx ? "成功" : "失败(null)"));
   return ctx;
 };
 try {
@@ -108,8 +120,21 @@ function _safeDefine(obj, key, value) {
   }
 }
 
+const _canvasRect = {
+  x: 0, y: 0, top: 0, left: 0,
+  right: _viewportWidth, bottom: _viewportHeight,
+  width: _viewportWidth, height: _viewportHeight,
+};
+function _getCanvasBoundingClientRect() {
+  return _canvasRect;
+}
+
 function _installCanvasMetrics(canvas) {
   if (!canvas) return;
+  _canvasRect.right = _viewportWidth;
+  _canvasRect.bottom = _viewportHeight;
+  _canvasRect.width = _viewportWidth;
+  _canvasRect.height = _viewportHeight;
   if (!canvas.style) _safeDefine(canvas, "style", {});
   if (canvas.style) {
     try {
@@ -121,13 +146,7 @@ function _installCanvasMetrics(canvas) {
   _safeDefine(canvas, "clientHeight", _viewportHeight);
   _safeDefine(canvas, "offsetWidth", _viewportWidth);
   _safeDefine(canvas, "offsetHeight", _viewportHeight);
-  _safeDefine(canvas, "getBoundingClientRect", function () {
-    return {
-      x: 0, y: 0, top: 0, left: 0,
-      right: _viewportWidth, bottom: _viewportHeight,
-      width: _viewportWidth, height: _viewportHeight,
-    };
-  });
+  _safeDefine(canvas, "getBoundingClientRect", _getCanvasBoundingClientRect);
 }
 
 // ── Event system ──────────────────────────────────────────────────
@@ -175,7 +194,7 @@ function _installCanvasEvents(obj, label) {
     } catch (_) {}
   }
   if (ok) {
-    console.log("[Adapter] ✓", label, "addEventListener 安装成功");
+    _debugLog("[Adapter] ✓", label, "addEventListener 安装成功");
   } else {
     console.warn("[Adapter] ✗", label, "addEventListener 安装失败 — 将依赖 Proxy");
   }
@@ -194,6 +213,7 @@ let _usableCanvas = _mainCanvas;
 const _needProxy = (_mainCanvas.getContext !== _wrappedGetContext) || !_canvasAddELOK;
 if (_needProxy) {
   console.warn("[Adapter] ⚠ canvas 属性包装不完整，启用 Proxy 方案");
+  const _boundProxyMethods = new Map();
   _usableCanvas = new Proxy(_mainCanvas, {
     get(target, prop, receiver) {
       if (prop === "getContext") return _wrappedGetContext;
@@ -201,7 +221,14 @@ if (_needProxy) {
       if (prop === "removeEventListener") return _wrappedRemoveEL;
       if (prop === "dispatchEvent") return _wrappedDispatchEL;
       const val = Reflect.get(target, prop, target);
-      if (typeof val === "function") return val.bind(target);
+      if (typeof val === "function") {
+        let entry = _boundProxyMethods.get(prop);
+        if (!entry || entry.raw !== val) {
+          entry = { raw: val, bound: val.bind(target) };
+          _boundProxyMethods.set(prop, entry);
+        }
+        return entry.bound;
+      }
       return val;
     },
     set(target, prop, value) {
@@ -213,9 +240,9 @@ if (_needProxy) {
   try { Object.defineProperty(_global, "canvas", { value: _usableCanvas, configurable: true, writable: true }); } catch (_) {
     try { _global.canvas = _usableCanvas; } catch (_2) {}
   }
-  console.log("[Adapter] Proxy canvas 已创建, GameGlobal.canvas 替换:", _global.canvas === _usableCanvas ? "成功" : "失败(将通过 __adapter.canvas 传递)");
+  _debugLog("[Adapter] Proxy canvas 已创建, GameGlobal.canvas 替换:", _global.canvas === _usableCanvas ? "成功" : "失败(将通过 __adapter.canvas 传递)");
 } else {
-  console.log("[Adapter] ✓ getContext + addEventListener 包装成功");
+  _debugLog("[Adapter] ✓ getContext + addEventListener 包装成功");
 }
 
 // ── Canvas DOM-like properties (Emscripten / Godot expect these) ─
@@ -319,12 +346,12 @@ const _document = {
   querySelector(sel) {
     if (!sel) return null;
     if (sel === "canvas" || sel === "#canvas" || sel === "#" || (typeof sel === "string" && sel.startsWith("#"))) {
-      console.log("[Adapter] querySelector('" + sel + "') → _mainCanvas");
+      _debugLog("[Adapter] querySelector('" + sel + "') → _mainCanvas");
       return _mainCanvas;
     }
     if (sel === "body") return _document.body;
     if (sel === "head") return _document.head;
-    console.log("[Adapter] querySelector('" + sel + "') → null");
+    _debugLog("[Adapter] querySelector('" + sel + "') → null");
     return null;
   },
   querySelectorAll(sel) {
@@ -510,11 +537,15 @@ const _location = {
 
 // ── performance ───────────────────────────────────────────────────
 const _perfStart = Date.now();
+const _hostPerf = (typeof globalThis !== "undefined" && globalThis.performance && typeof globalThis.performance.now === "function")
+  ? globalThis.performance
+  : null;
+const _perfNow = _hostPerf ? () => _hostPerf.now() : () => Date.now() - _perfStart;
 const _performance = {
-  now: () => Date.now() - _perfStart,
+  now: _perfNow,
   timing: { navigationStart: _perfStart },
   mark() {}, measure() {},
-  getEntriesByName: () => [], getEntriesByType: () => [],
+  getEntriesByName: _EMPTY_ARRAY_FN, getEntriesByType: _EMPTY_ARRAY_FN,
   clearMarks() {}, clearMeasures() {},
 };
 
@@ -607,12 +638,12 @@ let _nativeWebAudio = null;
 try {
   if (typeof _api.createWebAudioContext === "function") {
     _nativeWebAudio = _api.createWebAudioContext();
-    console.log("[Adapter] ✓ WebAudioContext (createWebAudioContext), sampleRate:", _nativeWebAudio.sampleRate, "state:", _nativeWebAudio.state);
+    _debugLog("[Adapter] ✓ WebAudioContext (createWebAudioContext), sampleRate:", _nativeWebAudio.sampleRate, "state:", _nativeWebAudio.state);
   } else if (typeof _api.getAudioContext === "function") {
     _nativeWebAudio = _api.getAudioContext();
-    console.log("[Adapter] ✓ AudioContext (getAudioContext), sampleRate:", _nativeWebAudio.sampleRate, "state:", _nativeWebAudio.state);
+    _debugLog("[Adapter] ✓ AudioContext (getAudioContext), sampleRate:", _nativeWebAudio.sampleRate, "state:", _nativeWebAudio.state);
   } else {
-    console.warn("[Adapter] 平台无 WebAudio API，音频将使用 InnerAudioContext 回退");
+    _debugLog("[Adapter] 平台无 WebAudio API，音频将使用 InnerAudioContext 回退");
   }
 } catch (e) {
   console.warn("[Adapter] WebAudioContext 创建失败:", e.message);
@@ -624,10 +655,10 @@ let _audioResumed = false;
 function _tryResumeAudio() {
   if (_audioResumed || !_nativeWebAudio) return;
   if (_nativeWebAudio.state === "suspended" || _nativeWebAudio.state === "interrupted") {
-    console.log("[Adapter] AudioContext state:", _nativeWebAudio.state, "→ resuming on user gesture");
+    _debugLog("[Adapter] AudioContext state:", _nativeWebAudio.state, "→ resuming on user gesture");
     try {
       _nativeWebAudio.resume().then(function () {
-        console.log("[Adapter] ✓ AudioContext resumed, state:", _nativeWebAudio.state);
+        _debugLog("[Adapter] ✓ AudioContext resumed, state:", _nativeWebAudio.state);
         _audioResumed = true;
       }).catch(function (e) {
         console.warn("[Adapter] AudioContext resume failed:", e.message);
@@ -644,16 +675,55 @@ function _tryResumeAudio() {
 // When createWebAudioContext is unavailable, use InnerAudioContext to play audio.
 // decodeAudioData saves raw audio bytes to a temp file; BufferSourceNode.start()
 // creates an InnerAudioContext pointing to that file.
-const _fs = typeof _api.getFileSystemManager === "function" ? _api.getFileSystemManager() : null;
+const _fs = !_nativeWebAudio ? PlatformRuntime.getFileSystemManager() : null;
 const _userDataPath = (_api.env && _api.env.USER_DATA_PATH) || "";
 let _audioTempIdx = 0;
+const _audioTempCache = new Map();
+
+// Best-effort async cleanup of leftover temp audio files from prior sessions.
+if (!_nativeWebAudio && _fs && _userDataPath && typeof _fs.readdir === "function" && typeof _fs.unlink === "function") {
+  try {
+    _fs.readdir({
+      dirPath: _userDataPath,
+      success(res) {
+        const files = res && Array.isArray(res.files) ? res.files : [];
+        for (let i = 0; i < files.length; i++) {
+          const name = files[i];
+          if (typeof name === "string" && name.startsWith("audio_tmp_") && name.endsWith(".bin")) {
+            try { _fs.unlink({ filePath: _userDataPath + "/" + name, fail() {} }); } catch (_) {}
+          }
+        }
+      },
+      fail() {},
+    });
+  } catch (_) {}
+}
+
+function _audioBufferKey(arrayBuffer) {
+  const bytes = arrayBuffer instanceof ArrayBuffer
+    ? new Uint8Array(arrayBuffer)
+    : ArrayBuffer.isView(arrayBuffer)
+      ? new Uint8Array(arrayBuffer.buffer, arrayBuffer.byteOffset, arrayBuffer.byteLength)
+      : null;
+  if (!bytes) return null;
+  const len = bytes.byteLength;
+  let h = 2166136261 ^ len;
+  const step = len > 256 ? Math.max(1, (len >>> 6)) : 1;
+  for (let i = 0; i < len; i += step) {
+    h = Math.imul(h ^ bytes[i], 16777619);
+  }
+  return len + ":" + (h >>> 0);
+}
 
 function _saveAudioTemp(arrayBuffer) {
   if (!_fs || !_userDataPath) return null;
+  const key = _audioBufferKey(arrayBuffer);
+  if (key && _audioTempCache.has(key)) return _audioTempCache.get(key);
   const idx = _audioTempIdx++;
   const path = _userDataPath + "/audio_tmp_" + idx + ".bin";
   try {
     _fs.writeFileSync(path, arrayBuffer, "binary");
+    if (key) _audioTempCache.set(key, path);
     return path;
   } catch (e) {
     console.warn("[Audio] failed to write temp audio:", e.message);
@@ -768,12 +838,20 @@ class _AudioContext {
     n._player = null;
     n.start = function () {
       if (n.buffer && n.buffer._tempPath) {
+        if (n._player) { try { n._player.stop(); n._player.destroy(); } catch (_) {} n._player = null; }
         const vol = (n._gainNode && n._gainNode.gain) ? n._gainNode.gain.value : 1;
-        n._player = _createInnerPlayer(n.buffer._tempPath, n.loop, vol);
-        if (n._player) {
-          n._player.onEnded(function () { if (n.onended) n.onended(); });
-          n._player.onError(function (e) { console.warn("[Audio] playback error:", e.errMsg); });
-          n._player.play();
+        const player = _createInnerPlayer(n.buffer._tempPath, n.loop, vol);
+        n._player = player;
+        if (player) {
+          player.onEnded(function () {
+            if (n._player === player) {
+              n._player = null;
+              try { player.destroy(); } catch (_) {}
+            }
+            if (n.onended) n.onended();
+          });
+          player.onError(function (e) { console.warn("[Audio] playback error:", e.errMsg); });
+          player.play();
         }
       }
     };
@@ -813,7 +891,7 @@ class _AudioContext {
     const buf = this.createBuffer(2, 1, sampleRate);
     if (tempPath) {
       buf._tempPath = tempPath;
-      console.log("[Audio] decoded to temp:", tempPath, "size:", data.byteLength);
+      _debugLog("[Audio] decoded to temp:", tempPath, "size:", data.byteLength);
     }
     if (success) { setTimeout(() => success(buf), 0); return; }
     return Promise.resolve(buf);
@@ -932,13 +1010,20 @@ const _evtCanvas = _global.canvas || _mainCanvas;
 const _activeTouchPositions = new Map();
 const _touchDispatchModes = new Map();
 
-function _finiteCoordinate(...values) {
-  for (const value of values) {
-    if (value === undefined || value === null || value === "") continue;
-    const number = Number(value);
-    if (Number.isFinite(number)) return number;
+function _finite2(primary, fallback) {
+  if (primary !== undefined && primary !== null && primary !== "") {
+    const n = Number(primary);
+    if (Number.isFinite(n)) return n;
+  }
+  if (fallback !== undefined && fallback !== null && fallback !== "") {
+    const n = Number(fallback);
+    if (Number.isFinite(n)) return n;
   }
   return 0;
+}
+
+function _touchListItem(i) {
+  return this[i] || null;
 }
 
 // Wrap individual touches so Emscripten sees every field it reads
@@ -947,73 +1032,99 @@ function _wrapTouch(t) {
   // TikTok Native documents screenX/screenY, while WeChat and Douyin commonly
   // expose clientX/clientY. Keep all providers in the logical canvas space;
   // the canvas rect scaling in Godot handles the final viewport transform.
-  const clientX = _finiteCoordinate(source.clientX, source.screenX);
-  const clientY = _finiteCoordinate(source.clientY, source.screenY);
+  const clientX = _finite2(source.clientX, source.screenX);
+  const clientY = _finite2(source.clientY, source.screenY);
   return {
     identifier: source.identifier ?? 0,
     clientX, clientY,
-    pageX: _finiteCoordinate(source.pageX, clientX),
-    pageY: _finiteCoordinate(source.pageY, clientY),
-    screenX: _finiteCoordinate(source.screenX, clientX),
-    screenY: _finiteCoordinate(source.screenY, clientY),
+    pageX: _finite2(source.pageX, clientX),
+    pageY: _finite2(source.pageY, clientY),
+    screenX: _finite2(source.screenX, clientX),
+    screenY: _finite2(source.screenY, clientY),
     radiusX: source.radiusX ?? 0, radiusY: source.radiusY ?? 0,
     rotationAngle: source.rotationAngle ?? 0, force: source.force ?? 1,
     target: _evtCanvas,
   };
 }
 function _wrapTouchList(raw) {
-  if (!raw) return [];
-  const arr = [];
-  for (let i = 0; i < raw.length; i++) arr.push(_wrapTouch(raw[i]));
-  arr.item = (i) => arr[i] || null;
+  const len = raw ? raw.length : 0;
+  const arr = new Array(len);
+  for (let i = 0; i < len; i++) arr[i] = _wrapTouch(raw[i]);
+  arr.item = _touchListItem;
   return arr;
 }
 
 function _changedTouches(r) {
-  return r && r.changedTouches ? r.changedTouches : [];
+  return r && r.changedTouches ? r.changedTouches : null;
 }
 
 function _hasTouchListeners() {
-  return ["touchstart", "touchmove", "touchend", "touchcancel"]
-    .some((type) => _eventListeners[type] && _eventListeners[type].length > 0);
+  return !!((_eventListeners.touchstart && _eventListeners.touchstart.length)
+    || (_eventListeners.touchmove && _eventListeners.touchmove.length)
+    || (_eventListeners.touchend && _eventListeners.touchend.length)
+    || (_eventListeners.touchcancel && _eventListeners.touchcancel.length));
 }
 
 function _setTouchDispatchMode(rawTouches, useTouchEvents) {
   for (let i = 0; i < rawTouches.length; i++) {
-    _touchDispatchModes.set(_wrapTouch(rawTouches[i]).identifier, useTouchEvents);
+    const raw = rawTouches[i];
+    _touchDispatchModes.set(raw && raw.identifier != null ? raw.identifier : 0, useTouchEvents);
   }
 }
 
-function _usesTouchEvents(t) {
-  const selected = _touchDispatchModes.get(t.identifier);
+function _usesTouchEventsById(identifier) {
+  const selected = _touchDispatchModes.get(identifier);
   return selected === undefined ? _hasTouchListeners() : selected;
 }
 
 function _rememberTouches(rawTouches) {
   for (let i = 0; i < rawTouches.length; i++) {
-    const touch = _wrapTouch(rawTouches[i]);
-    _activeTouchPositions.set(touch.identifier, {
-      clientX: touch.clientX,
-      clientY: touch.clientY,
-    });
+    const source = rawTouches[i] || {};
+    const id = source.identifier ?? 0;
+    const cx = _finite2(source.clientX, source.screenX);
+    const cy = _finite2(source.clientY, source.screenY);
+    const existing = _activeTouchPositions.get(id);
+    if (existing) {
+      existing.clientX = cx;
+      existing.clientY = cy;
+    } else {
+      _activeTouchPositions.set(id, { clientX: cx, clientY: cy });
+    }
   }
 }
 
 function _forgetTouches(rawTouches) {
   for (let i = 0; i < rawTouches.length; i++) {
-    const identifier = _wrapTouch(rawTouches[i]).identifier;
+    const raw = rawTouches[i];
+    const identifier = raw && raw.identifier != null ? raw.identifier : 0;
     _activeTouchPositions.delete(identifier);
     _touchDispatchModes.delete(identifier);
   }
 }
 
-function _movementFor(t) {
-  const previous = _activeTouchPositions.get(t.identifier);
-  return {
-    x: previous ? t.clientX - previous.clientX : 0,
-    y: previous ? t.clientY - previous.clientY : 0,
-  };
+class _TouchEvent {
+  constructor(type, raw) {
+    this.type = type;
+    this._rawTouches = raw && raw.touches ? raw.touches : null;
+    this._wrappedTouches = null;
+    this.changedTouches = _wrapTouchList(raw && raw.changedTouches);
+    this.target = _evtCanvas;
+    this.currentTarget = _evtCanvas;
+    this.srcElement = _evtCanvas;
+    this.cancelable = true;
+    this.bubbles = true;
+    this.timeStamp = _perfNow();
+  }
+  get touches() {
+    if (this._wrappedTouches === null) {
+      this._wrappedTouches = _wrapTouchList(this._rawTouches);
+    }
+    return this._wrappedTouches;
+  }
 }
+_TouchEvent.prototype.preventDefault = _NOOP;
+_TouchEvent.prototype.stopPropagation = _NOOP;
+_TouchEvent.prototype.stopImmediatePropagation = _NOOP;
 
 function _toMouseEvt(type, t, movementX = 0, movementY = 0) {
   return { type, clientX: t.clientX, clientY: t.clientY,
@@ -1023,16 +1134,11 @@ function _toMouseEvt(type, t, movementX = 0, movementY = 0) {
     movementX, movementY,
     button: 0, buttons: type === "mouseup" ? 0 : 1, detail: 0,
     target: _evtCanvas, currentTarget: _evtCanvas, srcElement: _evtCanvas,
-    cancelable: true, bubbles: true, timeStamp: Date.now(),
-    preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
+    cancelable: true, bubbles: true, timeStamp: _perfNow(),
+    preventDefault: _NOOP, stopPropagation: _NOOP, stopImmediatePropagation: _NOOP };
 }
 function _toTouchEvt(type, r) {
-  return { type,
-    touches: _wrapTouchList(r.touches),
-    changedTouches: _wrapTouchList(r.changedTouches),
-    target: _evtCanvas, currentTarget: _evtCanvas, srcElement: _evtCanvas,
-    cancelable: true, bubbles: true, timeStamp: Date.now(),
-    preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} };
+  return new _TouchEvent(type, r);
 }
 function _toPointerEvt(type, t, movementX = 0, movementY = 0) {
   const released = type === "pointerup" || type === "pointercancel";
@@ -1048,50 +1154,60 @@ function _toPointerEvt(type, t, movementX = 0, movementY = 0) {
     button: type === "pointermove" ? -1 : 0,
     buttons: released ? 0 : 1, detail: 0,
     target: _evtCanvas, currentTarget: _evtCanvas, srcElement: _evtCanvas,
-    cancelable: true, bubbles: true, timeStamp: Date.now(),
-    preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {},
-    getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } };
+    cancelable: true, bubbles: true, timeStamp: _perfNow(),
+    preventDefault: _NOOP, stopPropagation: _NOOP, stopImmediatePropagation: _NOOP,
+    getCoalescedEvents: _EMPTY_ARRAY_FN, getPredictedEvents: _EMPTY_ARRAY_FN };
 }
 
 let _touchDebugCount = 0;
 _api.onTouchStart((r) => {
-  const changed = _changedTouches(r); if (!changed.length) return;
-  const t = _wrapTouch(changed[0]);
+  const changed = _changedTouches(r); if (!changed || !changed.length) return;
   const useTouchEvents = _hasTouchListeners();
   _setTouchDispatchMode(changed, useTouchEvents);
-  _rememberTouches(changed);
   _tryResumeAudio();
-  if (_touchDebugCount < 5) { console.log("[Touch] START", t.clientX?.toFixed(0), t.clientY?.toFixed(0), "audio:", _nativeWebAudio ? _nativeWebAudio.state : "stub", "listeners:", Object.keys(_eventListeners).filter(k => _eventListeners[k]?.length).join(",")); _touchDebugCount++; }
+  if (_DEBUG && _touchDebugCount < 5) {
+    const dbg = _wrapTouch(changed[0]);
+    console.log("[Touch] START", dbg.clientX?.toFixed(0), dbg.clientY?.toFixed(0), "audio:", _nativeWebAudio ? _nativeWebAudio.state : "stub", "listeners:", Object.keys(_eventListeners).filter(k => _eventListeners[k]?.length).join(","));
+    _touchDebugCount++;
+  }
   if (useTouchEvents) {
     // Godot's default emulate_mouse_from_touch path creates exactly one mouse
     // sequence from this canonical touch stream. Sending compatibility mouse
     // events as well can fire press-mode buttons twice.
     _dispatchEvent("touchstart", _toTouchEvt("touchstart", r));
   } else {
+    _rememberTouches(changed);
+    const t = _wrapTouch(changed[0]);
     _dispatchEvent("pointerdown", _toPointerEvt("pointerdown", t));
     _dispatchEvent("mousedown", _toMouseEvt("mousedown", t));
   }
 });
 _api.onTouchMove((r) => {
-  const changed = _changedTouches(r); if (!changed.length) return;
-  const t = _wrapTouch(changed[0]);
-  const movement = _movementFor(t);
-  _rememberTouches(changed);
-  if (_usesTouchEvents(t)) {
+  const changed = _changedTouches(r); if (!changed || !changed.length) return;
+  const first = changed[0];
+  const firstId = first && first.identifier != null ? first.identifier : 0;
+  if (_usesTouchEventsById(firstId)) {
     // touchmove becomes ScreenDrag and Godot computes its relative movement.
     // Do not also send pointermove or the engine receives the delta twice.
     _dispatchEvent("touchmove", _toTouchEvt("touchmove", r));
   } else {
-    _dispatchEvent("pointermove", _toPointerEvt("pointermove", t, movement.x, movement.y));
-    _dispatchEvent("mousemove", _toMouseEvt("mousemove", t, movement.x, movement.y));
+    const t = _wrapTouch(first);
+    const previous = _activeTouchPositions.get(t.identifier);
+    const mx = previous ? t.clientX - previous.clientX : 0;
+    const my = previous ? t.clientY - previous.clientY : 0;
+    _rememberTouches(changed);
+    _dispatchEvent("pointermove", _toPointerEvt("pointermove", t, mx, my));
+    _dispatchEvent("mousemove", _toMouseEvt("mousemove", t, mx, my));
   }
 });
 _api.onTouchEnd((r) => {
-  const changed = _changedTouches(r); if (!changed.length) return;
-  const t = _wrapTouch(changed[0]);
-  if (_usesTouchEvents(t)) {
+  const changed = _changedTouches(r); if (!changed || !changed.length) return;
+  const first = changed[0];
+  const firstId = first && first.identifier != null ? first.identifier : 0;
+  if (_usesTouchEventsById(firstId)) {
     _dispatchEvent("touchend", _toTouchEvt("touchend", r));
   } else {
+    const t = _wrapTouch(first);
     _dispatchEvent("pointerup", _toPointerEvt("pointerup", t));
     _dispatchEvent("mouseup", _toMouseEvt("mouseup", t));
   }
@@ -1100,22 +1216,25 @@ _api.onTouchEnd((r) => {
 if (typeof _api.onTouchCancel === "function") {
   _api.onTouchCancel((r) => {
     const changed = _changedTouches(r);
-    if (changed.length) {
-      const t = _wrapTouch(changed[0]);
-      if (_usesTouchEvents(t)) {
+    if (changed && changed.length) {
+      const first = changed[0];
+      const firstId = first && first.identifier != null ? first.identifier : 0;
+      if (_usesTouchEventsById(firstId)) {
         _dispatchEvent("touchcancel", _toTouchEvt("touchcancel", r));
       } else {
+        const t = _wrapTouch(first);
         _dispatchEvent("pointercancel", _toPointerEvt("pointercancel", t));
         _dispatchEvent("mouseup", _toMouseEvt("mouseup", t));
       }
+      _forgetTouches(changed);
     }
-    _forgetTouches(changed);
   });
 }
 
 // ── Window resize ─────────────────────────────────────────────────
 if (typeof _api.onWindowResize === "function") {
   _api.onWindowResize((r) => {
+    PlatformRuntime.invalidateSystemInfo?.();
     const size = (r && r.size) || r || {};
     _setViewportSize(size.windowWidth, size.windowHeight);
     _window.innerWidth = _viewportWidth; _window.innerHeight = _viewportHeight;
@@ -1166,13 +1285,13 @@ _global.__adapter = {
   navigator: _navigator,
   canvas: _usableCanvas,
 };
-console.log("[Adapter] __adapter.canvas addEventListener:", typeof _usableCanvas.addEventListener);
+_debugLog("[Adapter] __adapter.canvas addEventListener:", typeof _usableCanvas.addEventListener);
 // Set canvas ID so Emscripten's "#canvas" selector works
 _safeDefine(_mainCanvas, "id", "canvas");
 
 // If GameGlobal.canvas is a different object (e.g. a Proxy was created), bridge it
 if (_global.canvas && _global.canvas !== _mainCanvas) {
-  console.log("[Adapter] ⚠ GameGlobal.canvas 与 _mainCanvas 不同，桥接中...");
+  _debugLog("[Adapter] ⚠ GameGlobal.canvas 与 _mainCanvas 不同，桥接中...");
   const _gc = _global.canvas;
 
   // Bridge getContext (cache WebGL contexts)
@@ -1198,13 +1317,13 @@ if (_global.canvas && _global.canvas !== _mainCanvas) {
   _safeDefine(_gc, "requestFullscreen", () => Promise.resolve());
 }
 
-console.log("[Adapter] ✓ 适配层初始化完成, canvas:", _mainCanvas.width + "x" + _mainCanvas.height);
-console.log("[Adapter] _mainCanvas === GameGlobal.canvas:", _mainCanvas === _global.canvas);
-console.log("[Adapter] _mainCanvas.id:", _mainCanvas.id);
-// Quick test
+_debugLog("[Adapter] ✓ 适配层初始化完成, canvas:", _mainCanvas.width + "x" + _mainCanvas.height);
+_debugLog("[Adapter] _mainCanvas === GameGlobal.canvas:", _mainCanvas === _global.canvas);
+_debugLog("[Adapter] _mainCanvas.id:", _mainCanvas.id);
+// Pre-warm main canvas WebGL2 context with Godot's defaults before Loader/Engine run.
 try {
   const _testCtx = _wrappedGetContext("webgl2");
-  console.log("[Adapter] 测试 getContext('webgl2'):", _testCtx ? "OK" : "FAILED");
+  _debugLog("[Adapter] 测试 getContext('webgl2'):", _testCtx ? "OK" : "FAILED");
 } catch (e) {
   console.error("[Adapter] 测试 getContext 异常:", e.message);
 }
@@ -1232,7 +1351,7 @@ try {
     }
     var orig = _origInstMap.get(native);
     var path = candidates[idx];
-    console.log("[WASM] loading:", path);
+    _debugLog("[WASM] loading:", path);
     return orig.call(native, path, imports).catch(function (e) {
       console.warn("[WASM] " + path + " failed:", e.name, e.message || String(e));
       return _tryLoad(native, candidates, imports, idx + 1);
@@ -1297,7 +1416,7 @@ try {
       WebAssembly = shim;
       activeRealmInstalled = WebAssembly === shim;
     } catch (_) {}
-    console.log(`[WASM] shim installed in ${installed}/${targets.length} realms`);
+    _debugLog(`[WASM] shim installed in ${installed}/${targets.length} realms`);
     if (installed !== targets.length || !activeRealmInstalled) {
       console.warn("[WASM] shim could not be installed in every runtime realm");
     }

@@ -49,9 +49,10 @@ function _getSystemInfoModern() {
 }
 
 function _jsonSafe(value) {
-  if (value === undefined) return "";
+  if (value === undefined || typeof value === "function") return "";
   try {
-    return JSON.stringify(value, (_key, v) => typeof v === "function" ? undefined : v);
+    const encoded = JSON.stringify(value);
+    return encoded === undefined ? "" : encoded;
   } catch (_) {
     return String(value);
   }
@@ -147,16 +148,50 @@ function _num(value) {
   return isFinite(n) ? n : 0;
 }
 
+const _BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
 function _bytesToBase64(bytes) {
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode.apply(null, chunk);
+  if (!bytes || bytes.byteLength === 0) return "";
+  if (typeof _api.arrayBufferToBase64 === "function") {
+    try {
+      const ab = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+        ? bytes.buffer
+        : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const native = _api.arrayBufferToBase64(ab);
+      if (typeof native === "string") return native;
+    } catch (_) {}
   }
-  if (typeof btoa === "function") return btoa(binary);
-  if (typeof Buffer !== "undefined") return Buffer.from(bytes).toString("base64");
-  return "";
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  }
+  const len = bytes.byteLength;
+  const parts = [];
+  const chunkTriplets = 16384; // 48 KiB input -> 64 KiB output per chunk
+  let i = 0;
+  while (i < len) {
+    const end = Math.min(len, i + chunkTriplets * 3);
+    const fullEnd = end - ((end - i) % 3);
+    let out = "";
+    for (; i < fullEnd; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out += _BASE64_CHARS[(n >>> 18) & 63]
+        + _BASE64_CHARS[(n >>> 12) & 63]
+        + _BASE64_CHARS[(n >>> 6) & 63]
+        + _BASE64_CHARS[n & 63];
+    }
+    if (i < end) {
+      const a = bytes[i];
+      const b = i + 1 < end ? bytes[i + 1] : 0;
+      const n = (a << 16) | (b << 8);
+      out += _BASE64_CHARS[(n >>> 18) & 63]
+        + _BASE64_CHARS[(n >>> 12) & 63]
+        + (i + 1 < end ? _BASE64_CHARS[(n >>> 6) & 63] : "=")
+        + "=";
+      i = end;
+    }
+    parts.push(out);
+  }
+  return parts.length === 1 ? parts[0] : parts.join("");
 }
 
 function _arrayBufferBytes(value) {
@@ -4130,9 +4165,10 @@ class GodotSDK {
 
   // ── File system bridge ─────────────────────────────────────────
 
-  async _persistentDigest(bytes) {
+  async _persistentDigest(bytes, yieldBytes = _SHA256_CHUNK_BYTES, yieldMs = 4) {
     // A content digest catches same-size edits and writes that share an mtime.
-    // Share a 64 KiB / 4 ms yield budget across files, including unchanged ones.
+    // Share a 64 KiB / 4 ms yield budget during live gameplay, or a coarser
+    // budget during pre-start boot restore to avoid host 4 ms timer clamps.
     // This does not depend on workers or crypto.subtle in the mini-game host.
     const state = new Int32Array([
       0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -4142,9 +4178,10 @@ class GodotSDK {
       || (this._persistentHashBudget = { bytes: 0, started: Date.now() });
     const length = bytes.byteLength;
     const fullEnd = length - (length % 64);
+    const chunkStep = Math.max(64, yieldBytes - (yieldBytes % 64));
     let offset = 0;
     do {
-      const end = Math.min(offset + _SHA256_CHUNK_BYTES, fullEnd);
+      const end = Math.min(offset + chunkStep, fullEnd);
       _sha256Blocks(state, words, bytes, offset, end);
       let processed = end - offset;
       offset = end;
@@ -4154,7 +4191,7 @@ class GodotSDK {
         processed += tail.length;
       }
       budget.bytes += processed;
-      if (budget.bytes >= _SHA256_CHUNK_BYTES || Date.now() - budget.started >= 4) {
+      if (budget.bytes >= yieldBytes || Date.now() - budget.started >= yieldMs) {
         budget.bytes = 0;
         await new Promise((resolve) => setTimeout(resolve, 0));
         budget.started = Date.now();
@@ -4163,28 +4200,61 @@ class GodotSDK {
     return Array.from(state, (value) => (value >>> 0).toString(16).padStart(8, "0")).join("");
   }
 
-  async syncPersistentFiles(roots, visitFiles) {
-    let missing = await this._syncPersistentSnapshot(roots, visitFiles);
+  async syncPersistentFiles(roots, visitFiles, dirtyMeta = null) {
+    const paths = [...new Set(roots.map(_normalizeVirtualPath))];
+    const rootsKey = paths.join("\0");
+    const uncertain = this._persistentUncertainPaths || (this._persistentUncertainPaths = new Set());
+    // Fast O(1) idle skip when real Emscripten FS dirty-tracking reports zero
+    // mutations since the last completed sync for the same roots.
+    if (
+      dirtyMeta
+      && dirtyMeta.tracked === true
+      && uncertain.size === 0
+      && this._persistentSyncedRootsKey === rootsKey
+      && this._persistentSyncedGen === dirtyMeta.generation
+    ) {
+      return;
+    }
+    const startGen = dirtyMeta && dirtyMeta.tracked === true ? dirtyMeta.generation : null;
+    let missing = await this._syncPersistentSnapshot(roots, visitFiles, dirtyMeta);
     // A save can rename a file after the walk and before its lazy read. Retry
     // with fresh names so even a final onHide flush can pick up the destination.
-    if (missing) missing = await this._syncPersistentSnapshot(roots, visitFiles);
+    if (missing) missing = await this._syncPersistentSnapshot(roots, visitFiles, null);
     if (missing) throw new Error(`Persistent file disappeared during sync: ${missing}`);
+    if (startGen !== null) {
+      this._persistentSyncedGen = startGen;
+      this._persistentSyncedRootsKey = rootsKey;
+    }
   }
 
-  async _syncPersistentSnapshot(roots, visitFiles) {
+  async _syncPersistentSnapshot(roots, visitFiles, dirtyMeta = null) {
     const { fs, userDataPath } = this._persistentHost("Persistent sync", "write");
     const paths = [...new Set(roots.map(_normalizeVirtualPath))];
     if (paths.length === 0 || typeof visitFiles !== "function") {
       throw new Error("Persistent sync requires roots and a synchronous FS visitor");
     }
+    const rootsKey = paths.join("\0");
+    // Reset per-sync hash yield timer so small edits do not immediately yield
+    // because more than 4 ms elapsed since the previous 5-second tick.
+    this._persistentHashBudget = { bytes: 0, started: Date.now() };
     const contains = (path) => paths.some((root) => root === "/" || path === root || path.startsWith(`${root}/`));
     const baseline = this._persistentManifest || (this._persistentManifest = new Map());
     const managedDirectories = this._persistentDirectories || (this._persistentDirectories = new Set());
     const uncertain = this._persistentUncertainPaths || (this._persistentUncertainPaths = new Set());
+    const syncedGen = this._persistentSyncedGen;
+    const canFilterUnchanged = !!(
+      dirtyMeta
+      && dirtyMeta.tracked === true
+      && typeof syncedGen === "number"
+      && this._persistentSyncedRootsKey === rootsKey
+      && dirtyMeta.fullRescanGen <= syncedGen
+      && dirtyMeta.dirtyGenByPath
+      && typeof dirtyMeta.dirtyGenByPath.get === "function"
+    );
     const snapshot = new Map();
     const directories = new Set();
     // Snapshot names, not file contents. Each lazy reader supplies independent
-    // FS.readFile bytes, so hashing/writing only retains one file at a time.
+    // bytes, so hashing/writing only retains one file at a time.
     visitFiles((path, readFile) => {
       const virtualPath = _normalizeVirtualPath(path);
       if (!contains(virtualPath)) throw new Error(`Persistent path is outside its roots: ${virtualPath}`);
@@ -4254,6 +4324,14 @@ class GodotSDK {
       managedDirectories.add(path);
     }
     for (const [path, readFile] of snapshot) {
+      if (
+        canFilterUnchanged
+        && baseline.has(path)
+        && !uncertain.has(path)
+        && (dirtyMeta.dirtyGenByPath.get(path) || 0) <= syncedGen
+      ) {
+        continue;
+      }
       let data;
       try {
         data = readFile();
@@ -4295,7 +4373,7 @@ class GodotSDK {
     if (typeof _api.getFileSystemManager !== "function") {
       throw new Error(`${operation} requires getFileSystemManager()`);
     }
-    const fs = _api.getFileSystemManager();
+    const fs = PlatformRuntime.getFileSystemManager();
     if (!fs) throw new Error(`${operation}: getFileSystemManager() returned no FileSystemManager`);
     return {
       fs,
@@ -4310,9 +4388,14 @@ class GodotSDK {
     const { fs, userDataPath } = this._persistentHost("writeFile", "write");
     const idx = virtualPath.lastIndexOf("/");
     const dir = idx > 0 ? virtualPath.slice(0, idx) : "/";
-    await this._ensureDir(fs, `${userDataPath}${dir}`);
+    const managedDirectories = this._persistentDirectories;
+    if (!managedDirectories || !managedDirectories.has(dir)) {
+      await this._ensureDir(fs, `${userDataPath}${dir}`);
+    }
     const filePath = `${userDataPath}${virtualPath}`;
-    const data = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const data = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+      ? bytes.buffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
 
     // Some WeChat hosts reject zero-length writeFile data. Opening with w+
     // creates or truncates an empty file without sending a write request.
@@ -4335,25 +4418,76 @@ class GodotSDK {
     return true;
   }
 
-  async restorePersistentPaths(paths = ["/userfs"]) {
-    if (!this.engine || typeof this.engine.copyToFS !== "function") {
-      throw new Error("Persistent restore requires an initialized Engine with copyToFS()");
-    }
+  async preloadPersistentPaths(paths = ["/userfs"]) {
     const persistentPaths = [...new Set((paths || []).map(_normalizeVirtualPath))];
     if (persistentPaths.length === 0) {
       throw new Error("Persistent restore requires at least one path");
     }
-    this._persistentPaths = persistentPaths;
-    let entries = 0;
-    for (const path of persistentPaths) entries += await this.copyLocalToFS(path);
-    return { method: "copyToFS", paths: persistentPaths.slice(), entries };
+    const { fs, userDataPath } = this._persistentHost("Persistent restore");
+    this._persistentHashBudget = { bytes: 0, started: Date.now() };
+    const directories = [];
+    const files = [];
+    const CONCURRENCY = 6;
+
+    const scanDir = async (root) => {
+      const platformRoot = `${userDataPath}${root}`;
+      if (_isBlockedTikTokPersistentWrite()) {
+        try {
+          await _fsCall(fs, "access", { path: platformRoot });
+        } catch (error) {
+          if (_isMissingHostPath(error)) return;
+          throw error;
+        }
+      } else {
+        await this._accessOrMkdir(fs, platformRoot);
+      }
+      directories.push(root);
+      const result = await _fsCall(fs, "readdir", { dirPath: platformRoot });
+      const names = Array.isArray(result.files)
+        ? result.files.filter((name) => name !== "." && name !== "..")
+        : [];
+      if (names.length === 0) return;
+
+      const subdirs = [];
+      for (let i = 0; i < names.length; i += CONCURRENCY) {
+        const batch = names.slice(i, i + CONCURRENCY);
+        await Promise.all(batch.map(async (name) => {
+          const child = _normalizeVirtualPath(`${root}/${name}`);
+          const platformPath = `${userDataPath}${child}`;
+          const statResult = await this._stat(fs, platformPath);
+          const stats = statResult.stats || statResult.stat || statResult;
+          if (stats && typeof stats.isDirectory === "function" && stats.isDirectory()) {
+            subdirs.push(child);
+          } else if (stats && typeof stats.isFile === "function" && stats.isFile()) {
+            const file = await _fsCall(fs, "readFile", { filePath: platformPath });
+            const bytes = _arrayBufferBytes(file.data);
+            if (!bytes) {
+              throw new Error(`FileSystemManager.readFile returned non-binary data for ${child}`);
+            }
+            const digest = _isBlockedTikTokPersistentWrite()
+              ? ""
+              : await this._persistentDigest(bytes, 1024 * 1024, 16);
+            files.push({ path: child, bytes, digest });
+          } else {
+            throw new Error(`FileSystemManager.stat returned an unknown entry type for ${child}`);
+          }
+        }));
+      }
+      for (const subdir of subdirs) {
+        await scanDir(subdir);
+      }
+    };
+
+    for (const root of persistentPaths) {
+      await scanDir(root);
+    }
+    return { paths: persistentPaths, directories, files };
   }
 
-  async copyLocalToFS(path) {
+  async applyPreloadedPersistentPaths(preloaded) {
     if (!this.engine || typeof this.engine.copyToFS !== "function") {
       throw new Error("Persistent restore requires an initialized Engine with copyToFS()");
     }
-    const root = _normalizeVirtualPath(path);
     const ensureDirectory = typeof this.engine.ensureFSDirectory === "function"
       ? this.engine.ensureFSDirectory.bind(this.engine)
       : this.engine.rtenv && typeof this.engine.rtenv.ensureFSDirectory === "function"
@@ -4362,50 +4496,56 @@ class GodotSDK {
     if (!ensureDirectory) {
       throw new Error("Persistent restore requires Engine.ensureFSDirectory()");
     }
-    await Promise.resolve(ensureDirectory(root));
-
-    const { fs, userDataPath } = this._persistentHost("Persistent restore");
-    const platformRoot = `${userDataPath}${root}`;
-    if (_isBlockedTikTokPersistentWrite()) {
-      try {
-        await _fsCall(fs, "access", { path: platformRoot });
-      } catch (error) {
-        if (_isMissingHostPath(error)) return 0;
-        throw error;
-      }
-    } else {
-      await this._accessOrMkdir(fs, platformRoot);
-    }
-    const result = await _fsCall(fs, "readdir", { dirPath: platformRoot });
+    const persistentPaths = preloaded.paths.slice();
+    this._persistentPaths = persistentPaths;
     const managedDirectories = this._persistentDirectories || (this._persistentDirectories = new Set());
-    managedDirectories.add(root);
-    const names = Array.isArray(result.files)
-      ? result.files.filter((name) => name !== "." && name !== "..")
-      : [];
-    let entries = 0;
-    for (const name of names) {
-      const child = _normalizeVirtualPath(`${root}/${name}`);
-      const platformPath = `${userDataPath}${child}`;
-      const statResult = await this._stat(fs, platformPath);
-      const stats = statResult.stats || statResult.stat || statResult;
-      if (stats && typeof stats.isDirectory === "function" && stats.isDirectory()) {
-        entries += 1 + await this.copyLocalToFS(child);
-      } else if (stats && typeof stats.isFile === "function" && stats.isFile()) {
-        const file = await _fsCall(fs, "readFile", { filePath: platformPath });
-        const bytes = _arrayBufferBytes(file.data);
-        if (!bytes) {
-          throw new Error(`FileSystemManager.readFile returned non-binary data for ${child}`);
-        }
-        this.engine.copyToFS(child, bytes);
-        const baseline = this._persistentManifest || (this._persistentManifest = new Map());
-        baseline.set(child, await this._persistentDigest(bytes));
-        if (this._persistentUncertainPaths) this._persistentUncertainPaths.delete(child);
-        entries += 1;
-      } else {
-        throw new Error(`FileSystemManager.stat returned an unknown entry type for ${child}`);
-      }
+    const baseline = this._persistentManifest || (this._persistentManifest = new Map());
+    const rootSet = new Set(persistentPaths);
+    for (const root of persistentPaths) {
+      await Promise.resolve(ensureDirectory(root));
     }
-    return entries;
+    let entries = 0;
+    const dirsSorted = preloaded.directories.slice().sort((a, b) => a.length - b.length);
+    for (const dir of dirsSorted) {
+      if (!rootSet.has(dir)) {
+        await Promise.resolve(ensureDirectory(dir));
+        entries += 1;
+      }
+      managedDirectories.add(dir);
+    }
+    for (const item of preloaded.files) {
+      this.engine.copyToFS(item.path, item.bytes);
+      baseline.set(item.path, item.digest);
+      if (this._persistentUncertainPaths) this._persistentUncertainPaths.delete(item.path);
+      entries += 1;
+    }
+    // Synchronize the dirty-tracker baseline so restored files do not trigger
+    // an unnecessary full scan on the first 5-second tick.
+    const rtenv = this.engine.rtenv;
+    const getDirtyGen = (rtenv && typeof rtenv.getPersistentDirtyGeneration === "function")
+      ? () => rtenv.getPersistentDirtyGeneration()
+      : (typeof this.engine.getPersistentDirtyGeneration === "function"
+        ? () => this.engine.getPersistentDirtyGeneration()
+        : null);
+    if (getDirtyGen) {
+      this._persistentSyncedGen = getDirtyGen();
+      this._persistentSyncedRootsKey = persistentPaths.join("\0");
+    }
+    return { method: "copyToFS", paths: persistentPaths, entries };
+  }
+
+  async restorePersistentPaths(paths = ["/userfs"]) {
+    if (!this.engine || typeof this.engine.copyToFS !== "function") {
+      throw new Error("Persistent restore requires an initialized Engine with copyToFS()");
+    }
+    const preloaded = await this.preloadPersistentPaths(paths);
+    return this.applyPreloadedPersistentPaths(preloaded);
+  }
+
+  async copyLocalToFS(path) {
+    const preloaded = await this.preloadPersistentPaths([path]);
+    const result = await this.applyPreloadedPersistentPaths(preloaded);
+    return result.entries;
   }
 
   syncfs(onSuccess, onError) {
@@ -4502,15 +4642,22 @@ class GodotSDK {
   }
 
   async _stat(fs, path) {
+    const primaryKey = this._statParamKey || "path";
+    const fallbackKey = primaryKey === "path" ? "filePath" : "path";
     try {
-      return await _fsCall(fs, "stat", { path });
-    } catch (pathError) {
+      const res = await _fsCall(fs, "stat", { [primaryKey]: path });
+      this._statParamKey = primaryKey;
+      return res;
+    } catch (primaryError) {
+      if (_isMissingHostPath(primaryError)) throw primaryError;
       try {
         // Older ByteDance host versions used `filePath` while current
         // TTMinis documentation uses `path` and returns `stats`.
-        return await _fsCall(fs, "stat", { filePath: path });
+        const res = await _fsCall(fs, "stat", { [fallbackKey]: path });
+        this._statParamKey = fallbackKey;
+        return res;
       } catch (_) {
-        throw pathError;
+        throw primaryError;
       }
     }
   }

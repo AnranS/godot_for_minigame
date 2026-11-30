@@ -437,4 +437,152 @@ await test("TikTok starts with an empty virtual user directory when no host save
   assert.deepEqual(f.calls.mkdirs, []);
 });
 
+await test("instrumented FS dirty tracking skips idle ticks, hashes only mutated files, and uses zero-copy lookupPath", async () => {
+  for (const name of ["wx", "tt", "TTMinis", "GameGlobal", "PlatformRuntime", "__godotMiniGamePlatformRuntime"]) {
+    delete globalThis[name];
+  }
+  const host = new Map();
+  put(host, "/host-data", null);
+  put(host, hostPath("/userfs/a.bin"), new Uint8Array(64).fill(1));
+  put(host, hostPath("/userfs/b.bin"), new Uint8Array(64).fill(2));
+
+  const virtual = new Map();
+  put(virtual, "/userfs", null);
+  const stats = { readdir: 0, readFile: 0, lookupPath: 0, hostWrites: [], hostUnlinks: [] };
+  const complete = (options, action) => {
+    try { options.success(action() || {}); } catch (error) { options.fail(error); }
+  };
+  const manager = {
+    access(o) { complete(o, () => { if (!host.has(o.path)) throw isMissing(o.path); }); },
+    mkdir(o) {
+      complete(o, () => {
+        let cur = "";
+        for (const part of o.dirPath.split("/").filter(Boolean)) {
+          cur += `/${part}`;
+          if (!host.has(cur)) host.set(cur, null);
+        }
+      });
+    },
+    readdir(o) { complete(o, () => ({ files: children(host, o.dirPath) })); },
+    stat(o) {
+      complete(o, () => {
+        const target = o.path || o.filePath;
+        if (!host.has(target)) throw isMissing(target);
+        const dir = host.get(target) === null;
+        return { stats: { isDirectory: () => dir, isFile: () => !dir } };
+      });
+    },
+    readFile(o) {
+      complete(o, () => {
+        if (!host.has(o.filePath)) throw isMissing(o.filePath);
+        return { data: host.get(o.filePath).slice().buffer };
+      });
+    },
+    writeFile(o) {
+      stats.hostWrites.push(o.filePath);
+      complete(o, () => { host.set(o.filePath, new Uint8Array(o.data).slice()); });
+    },
+    unlink(o) {
+      stats.hostUnlinks.push(o.filePath);
+      complete(o, () => { host.delete(o.filePath); });
+    },
+    rmdir(o) { complete(o, () => { host.delete(o.dirPath); }); },
+  };
+  globalThis.wx = { env: { USER_DATA_PATH: "/host-data" }, getFileSystemManager: () => manager };
+  const runtimeUrl = moduleUrl(fs.readFileSync(path.join(commonRoot, "js/platform_runtime.js"), "utf8"));
+  const sdkSource = fs.readFileSync(path.join(commonRoot, "js/libs/sdk.js"), "utf8")
+    .replace('"../platform_runtime"', JSON.stringify(runtimeUrl));
+  const { GodotSDK } = await import(moduleUrl(sdkSource));
+  const sdk = new GodotSDK();
+  const Module = {};
+  const FS = {
+    readdir(target) { stats.readdir++; return [".", "..", ...children(virtual, target)]; },
+    stat(target) { return { mode: virtual.get(target) === null ? "dir" : "file" }; },
+    isDir: (mode) => mode === "dir",
+    isFile: (mode) => mode === "file",
+    lookupPath(target) {
+      stats.lookupPath++;
+      const data = virtual.get(target);
+      if (data === undefined) throw isMissing(target);
+      return { node: data === null ? { contents: null, usedBytes: 0 } : { contents: data, usedBytes: data.byteLength } };
+    },
+    readFile(target) {
+      stats.readFile++;
+      if (!virtual.has(target)) throw isMissing(target);
+      return virtual.get(target).slice();
+    },
+    getPath(node) { return node && node.__path ? node.__path : ""; },
+    open(target, flags) {
+      // Mirror real Emscripten FS.open: overwriting an existing file calls
+      // FS.truncate(node, 0) with a node object (not a string path).
+      const existed = virtual.has(target);
+      if (existed && (flags === "w" || (typeof flags === "number" && (flags & 512)))) {
+        FS.truncate({ __path: target }, 0);
+      }
+      return { path: target };
+    },
+    write(stream, buf) {
+      if (!stream.path.startsWith("/dev/")) put(virtual, stream.path, buf);
+      return buf.byteLength;
+    },
+    writeFile(target, data) {
+      const st = FS.open(target, 577);
+      FS.write(st, data);
+    },
+    unlink(target) { virtual.delete(target); },
+    rename(from, to) { const v = virtual.get(from); virtual.delete(from); virtual.set(to, v); },
+    truncate(target) {
+      const p = typeof target === "string" ? target : FS.getPath(target);
+      put(virtual, p, new Uint8Array(0));
+    },
+    ftruncate(fd) { put(virtual, fd.path, new Uint8Array(0)); },
+    mkdir(target) { put(virtual, target, null); },
+    mkdirTree(target) { put(virtual, target, null); },
+    rmdir(target) { virtual.delete(target); },
+  };
+  vm.runInNewContext(copyPatch, { Module, GodotFS: { ENOENT: 44, _mount_points: ["/userfs"] }, FS });
+  sdk.set_engine({
+    ensureFSDirectory(target) { FS.mkdirTree(target); },
+    copyToFS(target, bytes) { FS.writeFile(target, bytes); },
+    copyFSToAdapter: (adapter, roots) => Module.copyFSToAdapter(adapter, roots),
+    getPersistentDirtyGeneration: () => Module.getPersistentDirtyGeneration(),
+  });
+
+  // Preload + apply restores both files and records clean dirty generation.
+  const preloaded = await sdk.preloadPersistentPaths(["/userfs"]);
+  const restored = await sdk.applyPreloadedPersistentPaths(preloaded);
+  assert.equal(restored.entries, 2);
+
+  // Idle syncfs must short-circuit without walking or reading FS, even after
+  // console/stdout writes to /dev/stdout.
+  stats.readdir = 0;
+  stats.readFile = 0;
+  stats.lookupPath = 0;
+  FS.write({ path: "/dev/stdout" }, new Uint8Array([65, 10]));
+  await sdk.syncfs();
+  assert.equal(stats.readdir, 0, "idle syncfs must skip FS.readdir");
+  assert.equal(stats.readFile, 0, "idle syncfs must skip FS.readFile");
+  assert.equal(stats.lookupPath, 0, "idle syncfs must skip FS.lookupPath");
+  assert.deepEqual(stats.hostWrites, []);
+
+  // Mutate only a.bin via FS.open + FS.write; only a.bin should be looked up and written.
+  const stream = FS.open("/userfs/a.bin", "w");
+  FS.write(stream, new Uint8Array([9, 8, 7, 6]));
+  await sdk.syncfs();
+  assert.equal(stats.readFile, 0, "zero-copy lookupPath should avoid FS.readFile");
+  assert.equal(stats.lookupPath, 1, "only the single dirty file should be read");
+  assert.deepEqual(stats.hostWrites, [hostPath("/userfs/a.bin")]);
+  assert.deepEqual([...host.get(hostPath("/userfs/a.bin"))], [9, 8, 7, 6]);
+
+  // Rename b.bin -> c.bin and verify delete + write propagation.
+  stats.hostWrites.length = 0;
+  stats.lookupPath = 0;
+  FS.rename("/userfs/b.bin", "/userfs/c.bin");
+  await sdk.syncfs();
+  assert.deepEqual(stats.hostWrites, [hostPath("/userfs/c.bin")]);
+  assert.deepEqual(stats.hostUnlinks, [hostPath("/userfs/b.bin")]);
+  assert.equal(host.has(hostPath("/userfs/b.bin")), false);
+  assert.equal(host.get(hostPath("/userfs/c.bin")).byteLength, 64);
+});
+
 console.log("persistence_sync.test.mjs: ok");

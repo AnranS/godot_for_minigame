@@ -97,8 +97,23 @@ async function testStreamErrorsAndZeroStatusRemainObservable() {
   assert.equal(response.ok, false);
 }
 
+async function testZeroCopyArrayBufferAndReleaseOnConsume() {
+  const fixture = await loadFetchFixture();
+  const backing = new Uint8Array([10, 20, 30, 40]);
+  const whole = new fixture.Response(backing);
+  const wholeBuf = await whole.arrayBuffer();
+  assert.equal(wholeBuf, backing.buffer, "full-buffer TypedArray must return underlying ArrayBuffer without copying");
+  assert.equal(whole._raw, null, "consuming a Response must release its retained raw buffer");
+
+  const sub = new fixture.Response(backing.subarray(1, 3));
+  const subBuf = await sub.arrayBuffer();
+  assert.notEqual(subBuf, backing.buffer, "partial TypedArray view must slice to its exact window");
+  assert.deepEqual([...new Uint8Array(subBuf)], [20, 30]);
+}
+
 await testTupleHeadersPreserveCredentialsAndBinaryNegotiation();
 await testNativeHeadersAndExplicitArrayBufferAreAccepted();
 await testStreamErrorsAndZeroStatusRemainObservable();
+await testZeroCopyArrayBufferAndReleaseOnConsume();
 
 console.log("fetch_headers.test.mjs: ok");

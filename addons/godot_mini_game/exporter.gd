@@ -73,6 +73,8 @@ var _cancel_requested := false
 var _pack_stop_result: Error = OK
 var _preserve_failed_stage := false
 var _publish_recovery_required := false
+var _staged_artifacts: Dictionary = {}
+static var _eval_import_regex: RegEx
 
 
 func cancel_export() -> void:
@@ -523,6 +525,7 @@ func _export_mini_game_impl(
 	_cancel_requested = false
 	_pack_stop_result = OK
 	_preserve_failed_stage = false
+	_staged_artifacts.clear()
 	last_pack_log_path = ""
 	_log("平台: %s | AppID: %s | 方向: %s" % [platform, appid, orientation])
 	_log("输出目录: %s" % output_dir)
@@ -580,61 +583,64 @@ func _export_mini_game_impl(
 			_rm_rf(staging_dir)
 			return err
 
-	# Step 1: Export .pck (lightweight, does not require export templates)
-	_log("步骤 1/7: 导出资源包 (.pck) ...")
-	err = await _export_pck(preset_name, staging_dir.path_join("engine/godot.zip"))
+	# Step 1-5: Export .pck in a background Godot child process while preparing
+	# the validated engine bundle, runtime JS templates, platform configs, and
+	# placeholders concurrently in staging.
+	_log("步骤 1/7: 导出资源包 (.pck) 并并行装配模板 ...")
+	var staging_prep_error := OK
+	var run_staging_steps := func() -> Error:
+		_log("步骤 2/7: 获取已校验的引擎模板束 ...")
+		var step_err := _obtain_engine_files(staging_dir, bundle, platform)
+		if step_err != OK:
+			return step_err
+
+		_log("步骤 3/7: 复制 JS 运行时模板 ...")
+		step_err = _copy_common_templates(staging_dir)
+		if step_err != OK:
+			return step_err
+
+		_log("步骤 4/7: 生成平台配置 (%s) ..." % platform)
+		step_err = _copy_platform_templates(platform, staging_dir, appid, orientation)
+		if step_err != OK:
+			return step_err
+
+		# Step 5: Create placeholder files for the subpackage structure declared in game.json.
+		# Both /engine and /subpacks are listed under the platform-specific subpackage
+		# field in game.json. Every root must contain an entry file. TikTok also rejects
+		# zero-byte files at upload, so its generated entry contains a harmless comment.
+		_log("步骤 5/7: 创建占位文件 ...")
+		var subpackage_placeholder := (
+			"// Generated subpackage entry.\n" if platform == "tiktok" else "")
+		step_err = _write_text_recorded(
+			staging_dir, "engine/game.js", subpackage_placeholder)
+		if step_err == OK:
+			step_err = _write_text_recorded(
+				staging_dir, "subpacks/game.js", subpackage_placeholder)
+		if step_err == OK:
+			step_err = _generate_placeholder_images(staging_dir)
+		return step_err
+
+	err = await _export_pck(
+		preset_name,
+		staging_dir.path_join("engine/godot.zip"),
+		func() -> Error:
+			staging_prep_error = run_staging_steps.call()
+			return staging_prep_error,
+	)
 	if err != OK:
 		if not _preserve_failed_stage:
 			_rm_rf(staging_dir)
 		else:
 			_log("[color=yellow]暂存目录已保留，请确认子进程结束后检查: %s[/color]" % staging_dir)
-		_log("[color=red]导出 PCK 失败: %s[/color]" % error_string(err))
-		return err
-
-	# Step 2: Copy both engine files from the same validated bundle.
-	_log("步骤 2/7: 获取已校验的引擎模板束 ...")
-	err = _obtain_engine_files(staging_dir, bundle, platform)
-	if err != OK:
-		_rm_rf(staging_dir)
-		return err
-
-	# Step 3: Copy common JS runtime templates
-	_log("步骤 3/7: 复制 JS 运行时模板 ...")
-	err = _copy_common_templates(staging_dir)
-	if err != OK:
-		_rm_rf(staging_dir)
-		return err
-
-	# Step 4: Copy platform-specific entry & configs
-	_log("步骤 4/7: 生成平台配置 (%s) ..." % platform)
-	err = _copy_platform_templates(platform, staging_dir, appid, orientation)
-	if err != OK:
-		_rm_rf(staging_dir)
-		return err
-
-	# Step 5: Create placeholder files for the subpackage structure declared in game.json.
-	# Both /engine and /subpacks are listed under the platform-specific subpackage
-	# field in game.json. Every root must contain an entry file. TikTok also rejects
-	# zero-byte files at upload, so its generated entry contains a harmless comment.
-	_log("步骤 5/7: 创建占位文件 ...")
-	var subpackage_placeholder := (
-		"// Generated subpackage entry.\n" if platform == "tiktok" else "")
-	err = _write_text(
-		staging_dir.path_join("engine/game.js"), subpackage_placeholder)
-	if err == OK:
-		err = _write_text(
-			staging_dir.path_join("subpacks/game.js"), subpackage_placeholder)
-	if err == OK:
-		err = _generate_placeholder_images(staging_dir)
-	if err != OK:
-		_rm_rf(staging_dir)
+		if staging_prep_error == OK:
+			_log("[color=red]导出 PCK 失败: %s[/color]" % error_string(err))
 		return err
 
 	_log("步骤 6/7: 生成产物校验清单 ...")
 	err = _write_output_manifest(staging_dir, platform, orientation, bundle)
-	# _publish_staging performs the complete hash/configuration validation below,
-	# immediately before taking the publication lock. Do not scan the same staged
-	# files twice without any intervening writes.
+	# _publish_staging validates the manifest structure, JSON, and platform
+	# configuration immediately before taking the lock without re-hashing
+	# files whose SHA-256 was just computed in this same staging directory.
 	if err != OK:
 		_rm_rf(staging_dir)
 		_log("[color=red]最终产物校验失败: %s[/color]" % error_string(err))
@@ -646,6 +652,7 @@ func _export_mini_game_impl(
 		output_path,
 		platform,
 		str(output_check.get("state_token", "")),
+		true,
 	)
 	if err != OK:
 		if not _publish_recovery_required and DirAccess.dir_exists_absolute(staging_dir):
@@ -795,7 +802,14 @@ func _write_output_manifest(
 	for relative_path in required_files:
 		if relative_path == OUTPUT_MANIFEST:
 			continue
-		var metadata := _file_metadata(output_dir.path_join(relative_path))
+		var full_path := output_dir.path_join(relative_path)
+		var metadata: Dictionary = {}
+		if _staged_artifacts.has(relative_path):
+			var cached: Dictionary = _staged_artifacts[relative_path]
+			if _file_size(full_path) == int(cached.get("size", -1)):
+				metadata = cached
+		if metadata.is_empty():
+			metadata = _file_metadata(full_path)
 		if metadata.is_empty():
 			return ERR_FILE_NOT_FOUND
 		output_artifacts[relative_path] = metadata
@@ -837,7 +851,11 @@ func _write_output_manifest(
 		output_dir.path_join(OUTPUT_MANIFEST), JSON.stringify(value, "\t") + "\n")
 
 
-func _validate_output_manifest(output_dir: String, platform: String) -> Error:
+func _validate_output_manifest(
+	output_dir: String,
+	platform: String,
+	verify_hashes: bool = true,
+) -> Error:
 	if not SUPPORTED_PLATFORMS.has(platform):
 		return ERR_INVALID_PARAMETER
 	var manifest_path := output_dir.path_join(OUTPUT_MANIFEST)
@@ -920,14 +938,19 @@ func _validate_output_manifest(output_dir: String, platform: String) -> Error:
 			_log("  [color=red]产物清单缺少哈希: %s[/color]" % relative_path)
 			return ERR_INVALID_DATA
 		var expected: Dictionary = expected_value
-		var actual := _file_metadata(path)
-		if (
-			actual.is_empty()
-			or int(expected.get("size", -1)) != int(actual.get("size", -2))
-			or str(expected.get("sha256", "")) != str(actual.get("sha256", ""))
-		):
-			_log("  [color=red]产物大小或 SHA-256 不匹配: %s[/color]" % relative_path)
-			return ERR_FILE_CORRUPT
+		if verify_hashes:
+			var actual := _file_metadata(path)
+			if (
+				actual.is_empty()
+				or int(expected.get("size", -1)) != int(actual.get("size", -2))
+				or str(expected.get("sha256", "")) != str(actual.get("sha256", ""))
+			):
+				_log("  [color=red]产物大小或 SHA-256 不匹配: %s[/color]" % relative_path)
+				return ERR_FILE_CORRUPT
+		else:
+			if _file_size(path) != int(expected.get("size", -1)):
+				_log("  [color=red]产物大小不匹配: %s[/color]" % relative_path)
+				return ERR_FILE_CORRUPT
 
 	var json_files: PackedStringArray = [
 		"game.json", "project.config.json", OUTPUT_MANIFEST,
@@ -1021,11 +1044,13 @@ func _publish_staging(
 	output_dir: String,
 	platform: String,
 	expected_state_token: String,
+	skip_staged_rehash: bool = false,
 ) -> Error:
 	_publish_recovery_required = false
 	if expected_state_token.is_empty():
 		return ERR_INVALID_PARAMETER
-	var validation_err := _validate_output_manifest(staging_dir, platform)
+	var validation_err := _validate_output_manifest(
+		staging_dir, platform, not skip_staged_rehash)
 	if validation_err != OK:
 		return validation_err
 
@@ -1376,6 +1401,7 @@ func _rm_rf(global_path: String) -> void:
 	var da := DirAccess.open(global_path)
 	if not da:
 		return
+	da.include_hidden = true
 	da.list_dir_begin()
 	var entry := da.get_next()
 	while entry != "":
@@ -1403,7 +1429,11 @@ func _rm_rf(global_path: String) -> void:
 ##
 ## Failed, cancelled, and timed-out jobs retain their full child log. Once
 ## termination is confirmed, archive that log outside staging before cleanup.
-func _export_pck(preset_name: String, pck_path: String) -> Error:
+func _export_pck(
+	preset_name: String,
+	pck_path: String,
+	on_process_started: Callable = Callable(),
+) -> Error:
 	if _pack_in_progress or _active_pack_pid > 0:
 		return ERR_BUSY
 	_pack_in_progress = true
@@ -1411,12 +1441,16 @@ func _export_pck(preset_name: String, pck_path: String) -> Error:
 	_pack_stop_result = OK
 	_preserve_failed_stage = false
 	last_pack_log_path = ""
-	var result := await _export_pck_impl(preset_name, pck_path)
+	var result := await _export_pck_impl(preset_name, pck_path, on_process_started)
 	_pack_in_progress = false
 	return result
 
 
-func _export_pck_impl(preset_name: String, pck_path: String) -> Error:
+func _export_pck_impl(
+	preset_name: String,
+	pck_path: String,
+	on_process_started: Callable = Callable(),
+) -> Error:
 	if _active_pack_pid > 0:
 		return ERR_BUSY
 	if not is_finite(pack_timeout_seconds) or pack_timeout_seconds <= 0:
@@ -1446,6 +1480,13 @@ func _export_pck_impl(preset_name: String, pck_path: String) -> Error:
 	_active_pack_pid = pid
 	_pack_stop_result = OK
 	var started_ms := Time.get_ticks_msec()
+	if on_process_started.is_valid():
+		var parallel_err: Error = on_process_started.call()
+		if parallel_err != OK:
+			_stop_pack_process(parallel_err)
+			if FileAccess.file_exists(child_log):
+				DirAccess.remove_absolute(global_child_log)
+			return parallel_err
 	var wait_error := await _wait_for_pack_process()
 	if wait_error != OK:
 		_log_child_process_tail(child_log)
@@ -1574,16 +1615,23 @@ func _obtain_engine_files(
 	var expected_wasm_hash := str(wasm_entry.get("sha256", "")).to_lower()
 	var js_dst := output_dir.path_join("js/libs/godot.js")
 	var wasm_dst := output_dir.path_join("engine/godot.wasm.br")
-	var err := _copy_file(bundle.javascript_path, js_dst)
-	if err == OK and FileAccess.get_sha256(js_dst).to_lower() != expected_js_hash:
+	var js_copy := _copy_file_with_sha256(bundle.javascript_path, js_dst)
+	var err: Error = int(js_copy.get("error", ERR_CANT_CREATE))
+	if err == OK and str(js_copy.get("sha256", "")) != expected_js_hash:
 		err = ERR_FILE_CORRUPT
+	var wasm_copy := {}
 	if err == OK:
-		err = _copy_file(bundle.wasm_path, wasm_dst)
-	if err == OK and FileAccess.get_sha256(wasm_dst).to_lower() != expected_wasm_hash:
+		wasm_copy = _copy_file_with_sha256(bundle.wasm_path, wasm_dst)
+		err = int(wasm_copy.get("error", ERR_CANT_CREATE))
+	if err == OK and str(wasm_copy.get("sha256", "")) != expected_wasm_hash:
 		err = ERR_FILE_CORRUPT
 	if err != OK:
 		_log("[color=red]复制引擎模板束失败: %s[/color]" % error_string(err))
 		return err
+	_staged_artifacts["engine/godot.wasm.br"] = {
+		"size": int(wasm_copy.size),
+		"sha256": str(wasm_copy.sha256),
+	}
 	_log("  已使用 %s 模板束 (%s)" % [bundle.source, bundle.godot_version])
 	return _patch_godot_js(js_dst, platform)
 
@@ -1630,13 +1678,22 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 	# 2) getContext may fail on second call (context limit)
 	# 3) Fall back to cached context or GameGlobal.canvas
 	var _gl_create_old := "createContext:(canvas,webGLContextAttributes)=>{if(webGLContextAttributes.renderViaOffscreenBackBuffer)webGLContextAttributes[\"preserveDrawingBuffer\"]=true;var ctx=webGLContextAttributes.majorVersion>1?canvas.getContext(\"webgl2\",webGLContextAttributes):canvas.getContext(\"webgl\",webGLContextAttributes);if(!ctx)return 0;var handle=GL.registerContext(ctx,webGLContextAttributes);return handle}"
-	var _gl_create_new := "createContext:(canvas,webGLContextAttributes)=>{if(!canvas&&typeof GameGlobal!==\"undefined\")canvas=GameGlobal.canvas;if(!canvas){console.error(\"[GL] no canvas\");return 0}var type=webGLContextAttributes.majorVersion>1?\"webgl2\":\"webgl\";console.log(\"[GL.createContext] type=\"+type);var ctx=canvas.getContext(type,webGLContextAttributes);if(!ctx)ctx=canvas.getContext(type);if(!ctx&&canvas.__glctx)ctx=canvas.__glctx;if(!ctx&&typeof GameGlobal!==\"undefined\"&&GameGlobal.canvas&&GameGlobal.canvas!==canvas){ctx=GameGlobal.canvas.getContext(type,webGLContextAttributes)||GameGlobal.canvas.getContext(type);canvas=GameGlobal.canvas}if(!ctx){console.error(\"[GL] getContext failed\");return 0}canvas.__glctx=ctx;console.log(\"[GL.createContext] OK\");var handle=GL.registerContext(ctx,webGLContextAttributes);return handle}"
+	var _gl_create_new := "createContext:(canvas,webGLContextAttributes)=>{if(!canvas&&typeof GameGlobal!==\"undefined\")canvas=GameGlobal.canvas;if(!canvas){console.error(\"[GL] no canvas\");return 0}var type=webGLContextAttributes.majorVersion>1?\"webgl2\":\"webgl\";var dbg=typeof GameGlobal!==\"undefined\"&&!!GameGlobal.__godotDebug;if(dbg)console.log(\"[GL.createContext] type=\"+type);var ctx=canvas.getContext(type,webGLContextAttributes);if(!ctx)ctx=canvas.getContext(type);if(!ctx&&canvas.__glctx)ctx=canvas.__glctx;if(!ctx&&typeof GameGlobal!==\"undefined\"&&GameGlobal.canvas&&GameGlobal.canvas!==canvas){ctx=GameGlobal.canvas.getContext(type,webGLContextAttributes)||GameGlobal.canvas.getContext(type);canvas=GameGlobal.canvas}if(!ctx){console.error(\"[GL] getContext failed\");return 0}canvas.__glctx=ctx;if(dbg)console.log(\"[GL.createContext] OK\");var handle=GL.registerContext(ctx,webGLContextAttributes);return handle}"
 	if content.find(_gl_create_old) != -1:
 		content = content.replace(_gl_create_old, _gl_create_new)
 		modified = true
 	elif content.find(_gl_create_new) == -1:
 		_log("  [color=red]godot.js 缺少 GL.createContext 兼容补丁锚点[/color]")
 		return ERR_FILE_CORRUPT
+
+	# Avoid copying multi-megabyte buffers (e.g. engine/godot.zip) inside
+	# MEMFS.write when GodotFS.copy_to_fs installs preloaded or restored files.
+	# Emscripten's MEMFS.write still forces a copy whenever buffer.buffer === HEAP8.buffer.
+	var _copy_to_fs_old := "FS.writeFile(path,new Uint8Array(buffer))"
+	var _copy_to_fs_new := "FS.writeFile(path,ArrayBuffer.isView(buffer)?new Uint8Array(buffer.buffer,buffer.byteOffset,buffer.byteLength):new Uint8Array(buffer),{canOwn:true})"
+	if content.find(_copy_to_fs_old) != -1:
+		content = content.replace(_copy_to_fs_old, _copy_to_fs_new)
+		modified = true
 
 	# Neutralize connectPositionWorklet — the position-reporting AudioWorkletNode
 	# cannot be connected to real native AudioNodes in mini-game runtimes.
@@ -1674,10 +1731,10 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 		_log("  [color=red]godot.js 缺少音频驱动选择补丁锚点[/color]")
 		return ERR_FILE_CORRUPT
 
-	# Also patch isWebGLAvailable to always report true for WebGL2
-	# (the actual context works, but the test canvas may fail due to context limits)
+	# Also patch isWebGLAvailable to reuse the already-created main canvas context
+	# instead of creating and leaking a second offscreen WebGL2 context.
 	var _webgl_check := "return !!document.createElement('canvas').getContext(['webgl', 'webgl2'][majorVersion - 1]);"
-	var _webgl_check_patched := "try{var _c=document.createElement('canvas');var _r=_c.getContext(['webgl','webgl2'][majorVersion-1]);console.log('[isWebGLAvailable] v='+majorVersion+' r='+!!_r);return !!_r}catch(e){return true;}"
+	var _webgl_check_patched := "try{var _c=(typeof GameGlobal!==\"undefined\"&&GameGlobal.__adapter&&GameGlobal.__adapter.canvas)||document.getElementById('canvas')||document.createElement('canvas');var _r=_c.getContext(['webgl','webgl2'][majorVersion-1]);if(typeof GameGlobal!==\"undefined\"&&GameGlobal.__godotDebug)console.log('[isWebGLAvailable] v='+majorVersion+' r='+!!_r);return !!_r}catch(e){return true;}"
 	if content.find(_webgl_check) != -1:
 		content = content.replace(_webgl_check, _webgl_check_patched)
 		modified = true
@@ -1779,7 +1836,7 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 	var _module_copy_anchor := "Module[\"copyToFS\"]=GodotFS.copy_to_fs;"
 	var _module_copy_marker := "Module[\"copyFSToAdapter\"]="
 	var _module_copy_legacy := "Module[\"copyFSToAdapter\"]=async function(adapter,roots){if(!adapter||typeof adapter.writeFile!==\"function\")throw new Error(\"Persistent adapter must provide writeFile(path, data)\");var scan=async function(path){var entries;try{entries=FS.readdir(path)}catch(error){if(error&&error.errno===GodotFS.ENOENT)return;throw error}for(const name of entries){if(name===\".\"||name===\"..\")continue;const child=path.replace(/\\/$/,\"\")+\"/\"+name;const stat=FS.stat(child);if(FS.isDir(stat.mode))await scan(child);else if(FS.isFile(stat.mode))await adapter.writeFile(child,FS.readFile(child))}};for(const root of(Array.isArray(roots)?roots:GodotFS._mount_points))await scan(root)};"
-	var _module_copy_patch := "Module[\"copyFSToAdapter\"]=function(adapter,roots){if(!adapter||typeof adapter.syncPersistentFiles!==\"function\")throw new Error(\"Persistent adapter must provide syncPersistentFiles(roots, visitFiles)\");var paths=Array.isArray(roots)?roots:GodotFS._mount_points;return adapter.syncPersistentFiles(paths,function(visit){var scan=function(path){var entries;try{entries=FS.readdir(path)}catch(error){if(error&&error.errno===GodotFS.ENOENT)return;throw error}visit(path,null);for(const name of entries){if(name===\".\"||name===\"..\")continue;const child=path.replace(/\\/$/,\"\")+\"/\"+name;const stat=FS.stat(child);if(FS.isDir(stat.mode))scan(child);else if(FS.isFile(stat.mode))visit(child,function(){return FS.readFile(child)})}};for(const root of paths)scan(root)})};"
+	var _module_copy_patch := "if(!FS.__mgDirty&&typeof FS.open===\"function\"&&typeof FS.write===\"function\"&&typeof FS.writeFile===\"function\"&&typeof FS.unlink===\"function\"&&typeof FS.rename===\"function\"){(function(){var d=FS.__mgDirty={tracked:true,generation:0,fullRescanGen:0,dirtyGenByPath:new Map()};var norm=function(p){if(typeof p!==\"string\"||!p)return \"\";var s=p.replace(/\\\\/g,\"/\");return s[0]===\"/\"?s:\"/\"+s};var pathOf=function(p){if(typeof p===\"string\")return p;if(p&&typeof FS.getPath===\"function\"){try{return FS.getPath(p)}catch(_){}}return \"\"};var mark=function(p,full){var np=norm(p);if(!full&&np&&(np===\"/dev\"||np.indexOf(\"/dev/\")===0||np===\"/proc\"||np.indexOf(\"/proc/\")===0))return;d.generation++;if(np)d.dirtyGenByPath.set(np,d.generation);if(full)d.fullRescanGen=d.generation};var wO=FS.open;FS.open=function(p,f){var st=wO.apply(FS,arguments);if((typeof f===\"number\"&&((f&3)!==0||(f&64)!==0||(f&512)!==0))||(typeof f===\"string\"&&/[wa+]/.test(f)))mark((st&&st.path)||pathOf(p),false);return st};var wW=FS.write;FS.write=function(st){var r=wW.apply(FS,arguments);if(r>0){var sp=st&&st.path;mark(sp,!sp)}return r};var wWF=FS.writeFile;FS.writeFile=function(p){var r=wWF.apply(FS,arguments);mark(pathOf(p),false);return r};var wU=FS.unlink;FS.unlink=function(p){var r=wU.apply(FS,arguments);mark(pathOf(p),false);return r};var wR=FS.rename;FS.rename=function(o,n){var r=wR.apply(FS,arguments);mark(pathOf(o),false);mark(pathOf(n),true);return r};if(typeof FS.truncate===\"function\"){var wT=FS.truncate;FS.truncate=function(p){var r=wT.apply(FS,arguments);var tp=pathOf(p);mark(tp,!tp);return r}}if(typeof FS.ftruncate===\"function\"){var wFT=FS.ftruncate;FS.ftruncate=function(fd){var r=wFT.apply(FS,arguments);var st=typeof FS.getStream===\"function\"?FS.getStream(fd):null;var sp=st&&st.path;mark(sp,!sp);return r}}if(typeof FS.mkdir===\"function\"){var wM=FS.mkdir;FS.mkdir=function(p){var r=wM.apply(FS,arguments);mark(pathOf(p),false);return r}}if(typeof FS.mkdirTree===\"function\"){var wMT=FS.mkdirTree;FS.mkdirTree=function(p){var r=wMT.apply(FS,arguments);mark(pathOf(p),false);return r}}if(typeof FS.rmdir===\"function\"){var wRM=FS.rmdir;FS.rmdir=function(p){var r=wRM.apply(FS,arguments);mark(pathOf(p),false);return r}}})();}Module[\"getPersistentDirtyGeneration\"]=function(){return FS.__mgDirty?FS.__mgDirty.generation:0};Module[\"copyFSToAdapter\"]=function(adapter,roots){if(!adapter||typeof adapter.syncPersistentFiles!==\"function\")throw new Error(\"Persistent adapter must provide syncPersistentFiles(roots, visitFiles)\");var paths=Array.isArray(roots)?roots:GodotFS._mount_points;var readNode=typeof FS.lookupPath===\"function\"?function(p){var n=FS.lookupPath(p,{follow:true}).node;if(n&&n.contents&&n.contents.subarray)return n.contents.subarray(0,n.usedBytes||0);return FS.readFile(p)}:function(p){return FS.readFile(p)};return adapter.syncPersistentFiles(paths,function(visit){var scan=function(path){var entries;try{entries=FS.readdir(path)}catch(error){if(error&&error.errno===GodotFS.ENOENT)return;throw error}visit(path,null);for(const name of entries){if(name===\".\"||name===\"..\")continue;const child=path.replace(/\\/$/,\"\")+\"/\"+name;const stat=FS.stat(child);if(FS.isDir(stat.mode))scan(child);else if(FS.isFile(stat.mode))visit(child,function(){return readNode(child)})}};for(const root of paths)scan(root)},FS.__mgDirty||null)};"
 	if content.find(_module_copy_legacy) != -1:
 		content = content.replace(_module_copy_legacy, _module_copy_patch)
 		modified = true
@@ -1883,9 +1940,10 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 			var bridge_start := content.find("var IDHandler", eval_start)
 			# Godot 4.7+ minifies wasm import keys (e.g. "Ab:_godot_js_eval"),
 			# so match the import entry by its value, not by its key.
-			var eval_import := RegEx.create_from_string(
-				"(?<=[{,])[A-Za-z0-9_$]+:_godot_js_eval(?=[,}])")
-			var eval_imports := eval_import.search_all(content)
+			if _eval_import_regex == null:
+				_eval_import_regex = RegEx.create_from_string(
+					"(?<=[{,])[A-Za-z0-9_$]+:_godot_js_eval(?=[,}])")
+			var eval_imports := _eval_import_regex.search_all(content)
 			if (
 				eval_start < 0
 				or eval_tail_start <= eval_start
@@ -1920,16 +1978,22 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 			return ERR_FILE_CORRUPT
 
 	if modified:
+		var utf8_bytes := content.to_utf8_buffer()
 		var out := FileAccess.open(path, FileAccess.WRITE)
 		if not out:
 			return FileAccess.get_open_error()
-		out.store_string(content)
+		out.store_buffer(utf8_bytes)
 		var write_error := out.get_error()
 		out.close()
 		if write_error != OK:
 			return write_error
-		if _file_size(path) != content.to_utf8_buffer().size():
+		if _file_size(path) != utf8_bytes.size():
 			return ERR_FILE_CORRUPT
+		if path.ends_with("js/libs/godot.js"):
+			_staged_artifacts["js/libs/godot.js"] = {
+				"size": utf8_bytes.size(),
+				"sha256": _sha256_bytes(utf8_bytes),
+			}
 		_log("  已注入 mini-game 兼容补丁到 godot.js")
 	return OK
 
@@ -1939,11 +2003,17 @@ func _patch_godot_js(path: String, platform: String = "wechat") -> Error:
 func _copy_common_templates(output_dir: String) -> Error:
 	var common := TEMPLATES + "common/"
 	for src_rel in COMMON_TEMPLATE_MAPPINGS:
+		var dst_rel: String = str(COMMON_TEMPLATE_MAPPINGS[src_rel])
 		var src_path: String = common + src_rel
-		var dst_path: String = output_dir.path_join(COMMON_TEMPLATE_MAPPINGS[src_rel])
-		var err := _copy_file(src_path, dst_path)
+		var dst_path: String = output_dir.path_join(dst_rel)
+		var copy_result := _copy_file_with_sha256(src_path, dst_path)
+		var err: Error = int(copy_result.get("error", ERR_CANT_CREATE))
 		if err != OK:
 			return err
+		_staged_artifacts[dst_rel] = {
+			"size": int(copy_result.size),
+			"sha256": str(copy_result.sha256),
+		}
 	return OK
 
 
@@ -1960,14 +2030,21 @@ func _copy_platform_templates(
 	var plat_dir := TEMPLATES + platform + "/"
 	var project_name := ProjectSettings.get_setting("application/config/name", "MiniGame")
 
-	var err := _copy_file(plat_dir + "game.js", output_dir.path_join("game.js"))
+	var game_copy := _copy_file_with_sha256(
+		plat_dir + "game.js", output_dir.path_join("game.js"))
+	var err: Error = int(game_copy.get("error", ERR_CANT_CREATE))
 	if err != OK:
 		return err
+	_staged_artifacts["game.js"] = {
+		"size": int(game_copy.size),
+		"sha256": str(game_copy.sha256),
+	}
 
 	err = _copy_template(
 		plat_dir + "game.json.template",
 		output_dir.path_join("game.json"),
 		appid, orientation, project_name,
+		"game.json",
 	)
 	if err != OK:
 		return err
@@ -1976,6 +2053,7 @@ func _copy_platform_templates(
 		plat_dir + "project.config.json.template",
 		output_dir.path_join("project.config.json"),
 		appid, orientation, project_name,
+		"project.config.json",
 	)
 	if err != OK:
 		return err
@@ -1985,6 +2063,7 @@ func _copy_platform_templates(
 			plat_dir + "project.private.config.json.template",
 			output_dir.path_join("project.private.config.json"),
 			appid, orientation, project_name,
+			"project.private.config.json",
 		)
 		if err != OK:
 			return err
@@ -1993,24 +2072,34 @@ func _copy_platform_templates(
 
 # ─── File utilities ────────────────────────────────────────────────
 
-func _copy_file(src: String, dst: String) -> Error:
+static func _sha256_bytes(data: PackedByteArray) -> String:
+	var hasher := HashingContext.new()
+	hasher.start(HashingContext.HASH_SHA256)
+	if not data.is_empty():
+		hasher.update(data)
+	return hasher.finish().hex_encode().to_lower()
+
+
+func _copy_file_with_sha256(src: String, dst: String) -> Dictionary:
 	var file := FileAccess.open(src, FileAccess.READ)
 	if not file:
 		_log("  [color=red]无法读取: %s[/color]" % src)
-		return FileAccess.get_open_error()
+		return {"error": FileAccess.get_open_error()}
 	var source_size := file.get_length()
 
 	var dir := dst.get_base_dir()
 	var err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
 	if err != OK:
 		file.close()
-		return err
+		return {"error": err}
 
 	var out := FileAccess.open(dst, FileAccess.WRITE)
 	if not out:
 		var open_error := FileAccess.get_open_error()
 		file.close()
-		return open_error
+		return {"error": open_error}
+	var hasher := HashingContext.new()
+	hasher.start(HashingContext.HASH_SHA256)
 	var copied: int = 0
 	while copied < source_size:
 		var chunk_size := mini(1024 * 1024, source_size - copied)
@@ -2018,21 +2107,32 @@ func _copy_file(src: String, dst: String) -> Error:
 		if chunk.size() != chunk_size:
 			file.close()
 			out.close()
-			return ERR_FILE_CORRUPT
+			return {"error": ERR_FILE_CORRUPT}
+		hasher.update(chunk)
 		out.store_buffer(chunk)
 		if out.get_error() != OK:
 			var chunk_error := out.get_error()
 			file.close()
 			out.close()
-			return chunk_error
+			return {"error": chunk_error}
 		copied += chunk.size()
 	file.close()
 	out.flush()
 	var write_error := out.get_error()
 	out.close()
 	if write_error != OK:
-		return write_error
-	return OK if _file_size(dst) == source_size else ERR_FILE_CORRUPT
+		return {"error": write_error}
+	if _file_size(dst) != source_size:
+		return {"error": ERR_FILE_CORRUPT}
+	return {
+		"error": OK,
+		"size": source_size,
+		"sha256": hasher.finish().hex_encode().to_lower(),
+	}
+
+
+func _copy_file(src: String, dst: String) -> Error:
+	return int(_copy_file_with_sha256(src, dst).get("error", ERR_CANT_CREATE))
 
 
 func _copy_template(
@@ -2041,6 +2141,7 @@ func _copy_template(
 	appid: String,
 	orientation: String,
 	project_name: String,
+	staged_key: String = "",
 ) -> Error:
 	var file := FileAccess.open(src, FileAccess.READ)
 	if not file:
@@ -2053,7 +2154,33 @@ func _copy_template(
 	text = text.replace("{{ORIENTATION}}", _json_string_contents(orientation))
 	text = text.replace("{{NAME}}", _json_string_contents(project_name))
 
+	if not staged_key.is_empty():
+		return _write_text_recorded(dst.get_base_dir(), staged_key, text)
 	return _write_text(dst, text)
+
+
+func _write_text_recorded(base_dir: String, relative_path: String, text: String) -> Error:
+	var path := base_dir.path_join(relative_path)
+	var dir := path.get_base_dir()
+	var err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
+	if err != OK:
+		return err
+	var utf8 := text.to_utf8_buffer()
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if not f:
+		return FileAccess.get_open_error()
+	f.store_buffer(utf8)
+	var write_error := f.get_error()
+	f.close()
+	if write_error != OK:
+		return write_error
+	if _file_size(path) != utf8.size():
+		return ERR_FILE_CORRUPT
+	_staged_artifacts[relative_path] = {
+		"size": utf8.size(),
+		"sha256": _sha256_bytes(utf8),
+	}
+	return OK
 
 
 func _write_text(path: String, text: String) -> Error:
@@ -2061,15 +2188,16 @@ func _write_text(path: String, text: String) -> Error:
 	var err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir))
 	if err != OK:
 		return err
+	var utf8 := text.to_utf8_buffer()
 	var f := FileAccess.open(path, FileAccess.WRITE)
 	if not f:
 		return FileAccess.get_open_error()
-	f.store_string(text)
+	f.store_buffer(utf8)
 	var write_error := f.get_error()
 	f.close()
 	if write_error != OK:
 		return write_error
-	return OK if _file_size(path) == text.to_utf8_buffer().size() else ERR_FILE_CORRUPT
+	return OK if _file_size(path) == utf8.size() else ERR_FILE_CORRUPT
 
 
 func _generate_placeholder_images(output_dir: String) -> Error:
@@ -2082,9 +2210,14 @@ func _generate_placeholder_images(output_dir: String) -> Error:
 	if not FileAccess.file_exists(logo_dst):
 		var bundled := TEMPLATES + "common/images/logo.png"
 		if FileAccess.file_exists(bundled):
-			err = _copy_file(bundled, logo_dst)
+			var logo_copy := _copy_file_with_sha256(bundled, logo_dst)
+			err = int(logo_copy.get("error", ERR_CANT_CREATE))
 			if err != OK:
 				return err
+			_staged_artifacts["images/logo.png"] = {
+				"size": int(logo_copy.size),
+				"sha256": str(logo_copy.sha256),
+			}
 			_log("  已复制 Godot 图标 → logo.png")
 		else:
 			var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)

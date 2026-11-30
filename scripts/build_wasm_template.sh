@@ -9,6 +9,8 @@ set -euo pipefail
 # Optional environment variables:
 #   GODOT_MINIGAME_BUILD_DIR  Persistent compiler/source cache.
 #   TEMPLATE_REVISION         Bundle revision (default: 2).
+#   DISABLE_3D                Set to 1 to pass disable_3d=yes for a smaller
+#                             2D-only custom template.
 #   EDITOR_COMMITS            Space-separated commits reported by the official
 #                             editor builds of this tag when they differ from
 #                             the tag commit; read them with
@@ -126,6 +128,10 @@ fi
 
 (
     cd "$SOURCE_DIR"
+    SCONS_EXTRA_FLAGS=()
+    if [ "${DISABLE_3D:-0}" = "1" ]; then
+        SCONS_EXTRA_FLAGS+=(disable_3d=yes)
+    fi
     scons platform=web target=template_release \
         arch=wasm32 \
         optimize=size \
@@ -136,6 +142,11 @@ fi
         module_webrtc_enabled=no \
         module_webxr_enabled=no \
         module_openxr_enabled=no \
+        module_mobile_vr_enabled=no \
+        module_camera_enabled=no \
+        module_enet_enabled=no \
+        module_upnp_enabled=no \
+        "${SCONS_EXTRA_FLAGS[@]}" \
         -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
 )
 

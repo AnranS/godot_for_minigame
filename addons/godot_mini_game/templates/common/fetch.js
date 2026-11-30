@@ -7,6 +7,14 @@ import { PlatformRuntime } from "./js/platform_runtime";
 
 const _api = PlatformRuntime.requireCapabilities(["fileSystem"], "fetch polyfill");
 const _global = PlatformRuntime.global;
+let _sharedTextEncoder = null;
+let _sharedTextDecoder = null;
+function _textEncoder() {
+  return _sharedTextEncoder || (_sharedTextEncoder = new TextEncoder());
+}
+function _textDecoder() {
+  return _sharedTextDecoder || (_sharedTextDecoder = new TextDecoder());
+}
 
 class Headers {
   constructor(init = {}) {
@@ -139,10 +147,10 @@ class Response {
       this.body = body;
     } else if (body != null) {
       let c;
-      if (typeof body === "string") c = new TextEncoder().encode(body);
+      if (typeof body === "string") c = _textEncoder().encode(body);
       else if (body instanceof ArrayBuffer) c = new Uint8Array(body);
       else if (ArrayBuffer.isView(body)) c = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
-      else if (typeof body === "object") c = new TextEncoder().encode(JSON.stringify(body));
+      else if (typeof body === "object") c = _textEncoder().encode(JSON.stringify(body));
       else c = new Uint8Array(0);
       this.body = new ReadableStream(c);
     } else {
@@ -153,6 +161,7 @@ class Response {
   _consume() {
     if (this.bodyUsed) return Promise.reject(new TypeError("Body consumed"));
     this.bodyUsed = true;
+    this._raw = null;
     if (!this.body) return Promise.resolve(new Uint8Array(0));
     const reader = this.body.getReader();
     const chunks = [];
@@ -176,12 +185,17 @@ class Response {
     return pump();
   }
 
-  text() { return this._consume().then(b => typeof b === "string" ? b : new TextDecoder().decode(b)); }
+  text() { return this._consume().then(b => typeof b === "string" ? b : _textDecoder().decode(b)); }
   json() { return this.text().then(JSON.parse); }
   arrayBuffer() {
     return this._consume().then(b => {
       if (b instanceof ArrayBuffer) return b;
-      if (ArrayBuffer.isView(b)) return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      if (ArrayBuffer.isView(b)) {
+        // Avoid copying multi-megabyte assets (e.g. engine/godot.zip) when the
+        // view already covers the entire underlying ArrayBuffer.
+        if (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength) return b.buffer;
+        return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+      }
       return new ArrayBuffer(0);
     });
   }
@@ -194,7 +208,7 @@ function _isLocalPath(url) {
 
 function _readLocalFile(url) {
   return new Promise((resolve, reject) => {
-    const fs = _api.getFileSystemManager();
+    const fs = PlatformRuntime.getFileSystemManager();
     fs.readFile({
       filePath: url,
       success(res) { resolve(res.data); },

@@ -167,6 +167,13 @@ static func _is_full_commit(value: String) -> bool:
 	return _matches("^[0-9a-f]{40}$", value)
 
 
+static var _regex_cache: Dictionary = {}
+
 static func _matches(pattern: String, value: String) -> bool:
-	var regex := RegEx.new()
-	return regex.compile(pattern) == OK and regex.search(value) != null
+	var regex: RegEx = _regex_cache.get(pattern)
+	if regex == null:
+		regex = RegEx.new()
+		if regex.compile(pattern) != OK:
+			return false
+		_regex_cache[pattern] = regex
+	return regex.search(value) != null

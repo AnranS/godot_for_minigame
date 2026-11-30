@@ -530,11 +530,32 @@ async function testScriptProcessorUsesTheHostImplementation() {
   assert.deepEqual(calls, ["createScriptProcessor:2048:2:2"], "the host's own ScriptProcessor drives the mixer");
 }
 
+async function testOptionalMaxDprCachedRectAndMonotonicPerfNow() {
+  installMiniGameGlobals("wechat");
+  globalThis.GameGlobal.__godotMaxDpr = 2;
+  await loadAdapter();
+  const { window, canvas } = globalThis.GameGlobal.__adapter;
+  assert.equal(window.devicePixelRatio, 2, "__godotMaxDpr should cap DPR when explicitly requested");
+  assert.equal(canvas.width, 780);
+  assert.equal(canvas.height, 1688);
+
+  const rect1 = canvas.getBoundingClientRect();
+  const rect2 = canvas.getBoundingClientRect();
+  assert.equal(rect1, rect2, "getBoundingClientRect should reuse the cached rect object");
+  assert.equal(rect1.width, 390);
+  assert.equal(rect1.height, 844);
+
+  const t1 = window.performance.now();
+  const t2 = window.performance.now();
+  assert.ok(t2 >= t1, "performance.now() must be monotonic");
+}
+
 await testLocalStorageEnumerationQuarantinesTikTokNative();
 await testLocalStorageEnumerationStillWorksOnWeChatAndDouyin();
 await testTiktokWebAssemblyShimCoversRuntimeRealms();
 await testDevtoolsKeepsHostFrameAliasesAndSubpackageAlert();
 await testScriptProcessorNeverTouchesHostAudioWithoutHostSupport();
 await testScriptProcessorUsesTheHostImplementation();
+await testOptionalMaxDprCachedRectAndMonotonicPerfNow();
 
 console.log("adapter_layout.test.mjs: ok");

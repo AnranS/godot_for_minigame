@@ -14,6 +14,10 @@ const _api = PlatformRuntime.requireCapabilities(
   "engine loader",
 );
 const _global = PlatformRuntime.global;
+const _DEBUG = !!_global.__godotDebug;
+function _debugLog(...args) {
+  if (_DEBUG) console.log(...args);
+}
 
 const LoaderConfig = {
   logo: "images/logo.png",
@@ -80,8 +84,8 @@ for (const target of [...new Set(_bridgeTargets)]) {
 // even when GameGlobal.canvas is a non-configurable native getter that we can't replace.
 const _canvas = (_global.__adapter && _global.__adapter.canvas) || _global.canvas || _api.createCanvas();
 const _window = (_global.__adapter && _global.__adapter.window) || _global.window || globalThis;
-console.log("[Loader] canvas source:", _global.__adapter?.canvas ? "__adapter.canvas" : "GameGlobal.canvas");
-console.log("[Loader] canvas.addEventListener:", typeof _canvas.addEventListener);
+_debugLog("[Loader] canvas source:", _global.__adapter?.canvas ? "__adapter.canvas" : "GameGlobal.canvas");
+_debugLog("[Loader] canvas.addEventListener:", typeof _canvas.addEventListener);
 
 class Loader {
   constructor(config) {
@@ -134,11 +138,11 @@ class Loader {
   }
 
   async loadSubpackages() {
-    console.log("[Loader] await loadSubpackage('engine')...");
+    _debugLog("[Loader] await loadSubpackage('engine')...");
     await new Promise((resolve, reject) => {
       _api.loadSubpackage({ name: "engine", success: resolve, fail: reject });
     });
-    console.log("[Loader] await loadSubpackage('engine') done");
+    _debugLog("[Loader] await loadSubpackage('engine') done");
     this._step();
   }
 
@@ -253,21 +257,32 @@ class Loader {
 
   async _loadOnce() {
     try {
-      console.log("[Loader] ▶ 开始加载流程");
+      _debugLog("[Loader] ▶ 开始加载流程");
 
-      console.log("[Loader] 1/6 加载图片资源...");
-      await Promise.all([waitForImage(this.bgImage), waitForImage(this.logoImage)]);
-      this._assertNotDisposed();
+      // Do not block engine subpackage download on splash image decoding.
+      // Repaint the loading screen only if at least one splash image finishes
+      // decoding asynchronously after the initial draw.
+      const needImageRepaint = !this.bgImage.complete || !this.logoImage.complete;
+      const imagesPromise = needImageRepaint
+        ? Promise.all([
+            waitForImage(this.bgImage),
+            waitForImage(this.logoImage),
+          ]).then(() => {
+            if (!this._loadingSurfaceCleaned && this.state !== "disposed") {
+              this._drawLoading();
+            }
+          })
+        : Promise.resolve();
 
-      console.log("[Loader] 2/6 图片加载完成，开始加载引擎子包...");
+      _debugLog("[Loader] 1/6 并行加载启动图与引擎子包...");
       this._step();
       await this.loadSubpackages();
       this._assertNotDisposed();
 
-      console.log("[Loader] 3/6 子包加载完成，初始化引擎...");
+      _debugLog("[Loader] 2/6 子包加载完成，初始化引擎...");
       this._step();
       const _Engine = _global.Engine || globalThis.Engine || null;
-      console.log("[Loader]     Engine 类:", _Engine ? "已找到" : "未找到!");
+      _debugLog("[Loader]     Engine 类:", _Engine ? "已找到" : "未找到!");
       if (!_Engine) throw new Error("Engine not found – godot.js may not have loaded correctly");
       const engine = new _Engine();
       _global.engine = engine;
@@ -296,25 +311,28 @@ class Loader {
       const configuredArgs = Array.isArray(engine.config.args) ? engine.config.args.slice() : [];
       engine.config.args = ["--main-pack", mainPack, ...configuredArgs];
 
-      console.log("[Loader] 4/7 初始化引擎并预加载主包...");
-      await Promise.all([
+      _debugLog("[Loader] 3/6 并行初始化引擎、预加载主包与读取持久目录...");
+      const [, , preloadedPersistent] = await Promise.all([
         engine.init(executable),
         engine.preloadFile(mainPack, mainPack),
+        godotSdk.preloadPersistentPaths(persistentPaths),
       ]);
       this._assertNotDisposed();
 
-      console.log("[Loader] 5/7 从宿主持久目录恢复 /userfs...");
-      const restored = await godotSdk.restorePersistentPaths(persistentPaths);
-      console.log(`[Loader]     已恢复 ${restored.entries || 0} 个持久文件系统条目`);
+      _debugLog("[Loader] 4/6 写入 /userfs 持久文件系统条目...");
+      const restored = await godotSdk.applyPreloadedPersistentPaths(preloadedPersistent);
+      _debugLog(`[Loader]     已恢复 ${restored.entries || 0} 个持久文件系统条目`);
       this._assertNotDisposed();
 
-      console.log("[Loader] 6/7 启动 Godot...");
-      console.log("[Loader]     canvas:", _canvas ? `${_canvas.width}x${_canvas.height}` : "null");
-      const ctx = _canvas.getContext("webgl2");
-      console.log("[Loader]     WebGL2 context:", ctx ? "OK" : "FAILED (null)");
-      if (ctx) {
-        console.log("[Loader]     GL_RENDERER:", ctx.getParameter?.(ctx.RENDERER));
-        console.log("[Loader]     GL_VERSION:", ctx.getParameter?.(ctx.VERSION));
+      _debugLog("[Loader] 5/6 启动 Godot...");
+      _debugLog("[Loader]     canvas:", _canvas ? `${_canvas.width}x${_canvas.height}` : "null");
+      if (_DEBUG) {
+        const ctx = _canvas.getContext("webgl2");
+        _debugLog("[Loader]     WebGL2 context:", ctx ? "OK" : "FAILED (null)");
+        if (ctx) {
+          _debugLog("[Loader]     GL_RENDERER:", ctx.getParameter?.(ctx.RENDERER));
+          _debugLog("[Loader]     GL_VERSION:", ctx.getParameter?.(ctx.VERSION));
+        }
       }
 
       // Engine.start() copies preloaded files and immediately invokes callMain.
@@ -325,8 +343,9 @@ class Loader {
       // Restoring above therefore guarantees user:// is ready before GDScript.
       await engine.start();
       this._assertNotDisposed();
+      void imagesPromise;
 
-      console.log("[Loader] 7/7 engine.start() 完成，设置文件同步...");
+      _debugLog("[Loader] 6/6 engine.start() 完成，设置文件同步...");
       if (_persistentWritebackEnabled) {
         this._syncTimer = _window.setInterval(() => {
           this._flushPersistentFiles("interval");
@@ -334,10 +353,10 @@ class Loader {
         this._hideSyncHandler = () => { this._flushPersistentFiles("hide"); };
         _api.onHide(this._hideSyncHandler);
       } else {
-        console.log("[Loader]     TikTok Native persistent writeback disabled; read-only restore remains enabled");
+        _debugLog("[Loader]     TikTok Native persistent writeback disabled; read-only restore remains enabled");
       }
       this.state = "running";
-      console.log("[Loader] ✓ 加载完成，游戏已启动");
+      _debugLog("[Loader] ✓ 加载完成，游戏已启动");
       return engine;
     } catch (err) {
       if (this.state !== "disposed") this.state = "failed";

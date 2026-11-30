@@ -83,14 +83,16 @@ class PlatformProvider {
       this.platform = "tiktok";
       this.apiPrefix = "TTMinis.game";
       this.api = tiktokApi;
+    } else if (ttApi) {
+      // Douyin DevTools / Helium also exposes a `wx` compatibility alias
+      // alongside `tt`, whereas WeChat never defines `tt`.
+      this.platform = "douyin";
+      this.apiPrefix = "tt";
+      this.api = ttApi;
     } else if (wxApi) {
       this.platform = "wechat";
       this.apiPrefix = "wx";
       this.api = wxApi;
-    } else if (ttApi) {
-      this.platform = "douyin";
-      this.apiPrefix = "tt";
-      this.api = ttApi;
     } else {
       this.platform = explicitPlatform;
       this.apiPrefix = "platform";
@@ -98,6 +100,9 @@ class PlatformProvider {
     }
 
     this.available = this.api !== EMPTY_API;
+    this._cachedSystemInfo = null;
+    this._cachedFileSystemManager = null;
+    this._cachedFsGetter = null;
     this.capabilities = Object.freeze(this._detectCapabilities());
     this.bridgeInfo = Object.freeze({
       brand: RUNTIME_BRAND,
@@ -149,10 +154,40 @@ class PlatformProvider {
     return this.api;
   }
 
-  getSystemInfo() {
-    const legacy = _callObject(this.api, "getSystemInfoSync") || {};
-    const modern = _callObject(this.api, "getWindowInfo") || {};
-    return Object.assign({}, legacy, modern);
+  getSystemInfo(forceRefresh = false) {
+    if (!forceRefresh && this._cachedSystemInfo) {
+      return this._cachedSystemInfo;
+    }
+    const modernWindow = _callObject(this.api, "getWindowInfo");
+    const modernDevice = _callObject(this.api, "getDeviceInfo");
+    const modernApp = _callObject(this.api, "getAppBaseInfo");
+    let info;
+    if (modernWindow && (modernDevice || modernApp)) {
+      info = Object.assign({}, modernDevice || {}, modernApp || {}, modernWindow);
+    } else {
+      const legacy = _callObject(this.api, "getSystemInfoSync") || {};
+      info = modernWindow ? Object.assign({}, legacy, modernWindow) : legacy;
+    }
+    this._cachedSystemInfo = info;
+    return info;
+  }
+
+  invalidateSystemInfo() {
+    this._cachedSystemInfo = null;
+  }
+
+  getFileSystemManager() {
+    const getter = this.api.getFileSystemManager;
+    if (typeof getter !== "function") return null;
+    if (this._cachedFileSystemManager && this._cachedFsGetter === getter) {
+      return this._cachedFileSystemManager;
+    }
+    const manager = getter.call(this.api);
+    if (manager) {
+      this._cachedFileSystemManager = manager;
+      this._cachedFsGetter = getter;
+    }
+    return manager || null;
   }
 
   getBridgeInfo() {

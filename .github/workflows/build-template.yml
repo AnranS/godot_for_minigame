@@ -150,6 +150,10 @@ jobs:
             module_webrtc_enabled=no \
             module_webxr_enabled=no \
             module_openxr_enabled=no \
+            module_mobile_vr_enabled=no \
+            module_camera_enabled=no \
+            module_enet_enabled=no \
+            module_upnp_enabled=no \
             -j"$(nproc)"
 
       - name: Extract packaged web template

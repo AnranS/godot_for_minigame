@@ -13,6 +13,9 @@ const BRIDGE_ABI := 1
 const PROFILE := "2d_full"
 const TARGET := "release"
 
+static var _emscripten_version_regex: RegEx
+static var _emscripten_compare_regex: RegEx
+
 var source: String = "none"
 var root_dir: String = ""
 var manifest_path: String = ""
@@ -26,6 +29,8 @@ var emscripten_version: String = ""
 var javascript_path: String = ""
 var wasm_path: String = ""
 var wasm_encoding: String = ""
+var _expected_js_hash: String = ""
+var _expected_wasm_hash: String = ""
 var commit_verified := false
 var valid := false
 var error: String = ""
@@ -67,12 +72,14 @@ static func normalize_commit(value: String) -> String:
 ## A release suffix is accepted for reproducible development toolchains, but
 ## the whole value must be path-safe and match the release manifest contract.
 static func normalize_emscripten_version(value: String) -> String:
-	var matcher := RegEx.new()
-	if matcher.compile(
-		"^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$"
-	) != OK:
-		return ""
-	return value if matcher.search(value) != null else ""
+	if _emscripten_version_regex == null:
+		_emscripten_version_regex = RegEx.new()
+		if _emscripten_version_regex.compile(
+			"^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$"
+		) != OK:
+			_emscripten_version_regex = null
+			return ""
+	return value if _emscripten_version_regex.search(value) != null else ""
 
 
 static func commits_match(template_commit: String, editor_commit: String) -> bool:
@@ -97,11 +104,13 @@ static func compare_emscripten_versions(left: String, right: String) -> int:
 		return -1
 	if right_value.is_empty():
 		return 1
-	var matcher := RegEx.new()
-	if matcher.compile("^([0-9]+)\\.([0-9]+)\\.([0-9]+)(.*)$") != OK:
-		return 0
-	var left_match := matcher.search(left_value)
-	var right_match := matcher.search(right_value)
+	if _emscripten_compare_regex == null:
+		_emscripten_compare_regex = RegEx.new()
+		if _emscripten_compare_regex.compile("^([0-9]+)\\.([0-9]+)\\.([0-9]+)(.*)$") != OK:
+			_emscripten_compare_regex = null
+			return 0
+	var left_match := _emscripten_compare_regex.search(left_value)
+	var right_match := _emscripten_compare_regex.search(right_value)
 	if left_match == null or right_match == null:
 		return 1 if left_value > right_value else -1
 	for group in range(1, 4):
@@ -176,6 +185,7 @@ static func load_from_directory(
 	editor_version: String,
 	editor_commit: String = "",
 	source_priority: int = 0,
+	verify_hashes: bool = true,
 ):
 	var bundle := new()
 	bundle.source = source_name
@@ -198,7 +208,7 @@ static func load_from_directory(
 		bundle.error = "Missing required template manifest: %s" % bundle.manifest_path
 		return bundle
 
-	bundle._validate(editor_version, editor_commit)
+	bundle._validate(editor_version, editor_commit, verify_hashes)
 	return bundle
 
 
@@ -207,7 +217,10 @@ static func select(
 	editor_version: String,
 	editor_commit: String = "",
 ):
-	var valid_bundles: Array = []
+	# Validate lightweight manifest metadata first, sort candidates by exact
+	# selection precedence, then SHA-256 verify only until the first winner
+	# passes. This avoids hashing 6+ MB WASM files for lower-priority bundles.
+	var metadata_valid: Array = []
 	for candidate_value in candidates:
 		if not candidate_value is Dictionary:
 			continue
@@ -218,6 +231,7 @@ static func select(
 			editor_version,
 			editor_commit,
 			int(candidate.get("priority", 0)),
+			false,
 		)
 		if not bundle.valid:
 			continue
@@ -235,9 +249,9 @@ static func select(
 				and int(bundle.manifest.get("revision", 0)) != int(candidate.revision))
 		):
 			continue
-		valid_bundles.append(bundle)
+		metadata_valid.append(bundle)
 
-	valid_bundles.sort_custom(func(a, b) -> bool:
+	metadata_valid.sort_custom(func(a, b) -> bool:
 		if int(a.priority) != int(b.priority):
 			return int(a.priority) > int(b.priority)
 		var emscripten_order := compare_emscripten_versions(
@@ -246,7 +260,10 @@ static func select(
 			return emscripten_order > 0
 		return str(a.root_dir) < str(b.root_dir)
 	)
-	return valid_bundles[0] if not valid_bundles.is_empty() else null
+	for bundle in metadata_valid:
+		if bundle._verify_artifact_hashes():
+			return bundle
+	return null
 
 
 func describe() -> Dictionary:
@@ -268,7 +285,7 @@ func describe() -> Dictionary:
 	}
 
 
-func _validate(editor_version: String, editor_commit: String) -> void:
+func _validate(editor_version: String, editor_commit: String, verify_hashes: bool = true) -> void:
 	if int(manifest.get("schema", 0)) != SCHEMA_VERSION:
 		error = "Unsupported template manifest schema"
 		return
@@ -372,15 +389,27 @@ func _validate(editor_version: String, editor_commit: String) -> void:
 	if js_hash.length() != 64 or wasm_hash.length() != 64:
 		error = "Template manifest requires SHA-256 for both engine files"
 		return
-	if _sha256(javascript_path) != js_hash:
-		error = "Template JavaScript SHA-256 mismatch"
-		return
-	if _sha256(wasm_path) != wasm_hash:
-		error = "Template WASM SHA-256 mismatch"
+	_expected_js_hash = js_hash
+	_expected_wasm_hash = wasm_hash
+	if verify_hashes and not _verify_artifact_hashes():
 		return
 
 	valid = true
 	error = ""
+
+
+func _verify_artifact_hashes() -> bool:
+	if _sha256(javascript_path) != _expected_js_hash:
+		valid = false
+		error = "Template JavaScript SHA-256 mismatch"
+		return false
+	if _sha256(wasm_path) != _expected_wasm_hash:
+		valid = false
+		error = "Template WASM SHA-256 mismatch"
+		return false
+	valid = true
+	error = ""
+	return true
 
 
 static func _entry(value: Variant) -> Dictionary:

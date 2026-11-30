@@ -168,6 +168,9 @@ func _init() -> void:
 	for marker in [
 		'Module["copyFSToAdapter"]=',
 		'Module["ensureFSDirectory"]=',
+		'Module["getPersistentDirtyGeneration"]=',
+		'{canOwn:true}',
+		'GameGlobal.__adapter&&GameGlobal.__adapter.canvas',
 		"copyFSToAdapter: function (adapter, roots)",
 		"ensureFSDirectory: function (path)",
 		"Engine.prototype['copyFSToAdapter']",
