@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/AnranS/godot_for_minigame/releases/latest">Download v0.3.3</a></strong> ·
+  <strong><a href="https://github.com/AnranS/godot_for_minigame/releases/latest">Download v0.3.4</a></strong> ·
   <a href="https://anrans.github.io/godot_for_minigame/quick-start/">Quick start</a> ·
   <a href="https://anrans.github.io/godot_for_minigame/guide/">Integration guide</a> ·
   <a href="https://anrans.github.io/godot_for_minigame/api/">API reference</a> ·
@@ -53,28 +53,21 @@
   <tr>
     <td width="50%" valign="top">
       <h3>One-click export</h3>
-      <p>Pick a platform in the Mini Game Export dock, enter the App ID, and export. The plugin writes the
-      resource pack, engine, JavaScript adapters, and <code>game.json</code> into a folder the platform
-      DevTools open directly.</p>
+      <p>Pick a platform in the Mini Game Export dock, enter the App ID, and export. The plugin writes the resource pack, engine, JavaScript adapters, and <code>game.json</code> into a folder the platform DevTools open directly.</p>
     </td>
     <td width="50%" valign="top">
       <h3>An engine that runs on devices</h3>
-      <p>Standard Web templates rely on SIMD, WASM exceptions, and threads, which mini-game WebAssembly on
-      real devices does not support. The bundled single-threaded WebGL 2 engine leaves them out and is
-      patched for each host at export time.</p>
+      <p>Standard Web templates rely on SIMD, WASM exceptions, and threads, which mini-game WebAssembly on real devices does not support. The bundled single-threaded WebGL 2 engine leaves them out and is patched for each host at export time.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <h3>One SDK for three hosts</h3>
-      <p><code>MiniGameSDK</code> offers 230 methods and 86 signals over <code>wx</code>, <code>tt</code>,
-      and <code>TTMinis.game</code>. It checks what each host supports before calling it and stays safe
-      to call while you develop in the editor.</p>
+      <p><code>MiniGameSDK</code> offers 230 methods and 86 signals over <code>wx</code>, <code>tt</code>, and <code>TTMinis.game</code>. It checks what each host supports before calling it and stays safe to call while you develop in the editor.</p>
     </td>
     <td width="50%" valign="top">
       <h3>Safe re-exports</h3>
-      <p>Every file is built and validated in a staging folder first. Only paths the plugin owns are
-      replaced, so your other files in the output folder are kept.</p>
+      <p>Every file is built and validated in a staging folder first. Only paths the plugin owns are replaced, so your other files in the output folder are kept.</p>
     </td>
   </tr>
 </table>
@@ -90,7 +83,7 @@ the export stops at preflight instead of failing at runtime.
 | `4.6.3.stable` (official editor) | `35e80b3a8822` | One-click download in the dock ([release](https://github.com/AnranS/godot_for_minigame/releases/tag/template-4.6.3-stable-emsdk-4.0.3-2d-full-release-abi-1-r2)) |
 | `4.6.1.stable` | `14d19694e0c8` | Bundled with the plugin |
 
-CI exports every certified version to all three platforms. Plugin `v0.3.3` ·
+CI exports every certified version to all three platforms. Plugin `v0.3.4` ·
 Emscripten `4.0.3` · build `2d_full` · `release` · revision `1` · Bridge ABI `1` ·
 template schema `1` · output schema `1`. [`support-matrix.json`](support-matrix.json) is the source
 of truth for these values in releases, CI, and the website.
@@ -167,7 +160,6 @@ other host-specific features use explicit per-platform mappings.
 
 - The engine is single-threaded: no `Thread`, GDExtension, C#, or WebRTC.
 - Mini-game hosts have no system fonts: set and subset a [CJK font](docs/USAGE.md#cjk-fonts) if the game shows Chinese, Japanese, or Korean text.
-- WeChat and Douyin currently render at 1× logical pixels, so high-DPI screens look slightly soft.
 - Each export produces one resource pack; splitting game resources into custom subpackages is not supported yet.
 - TikTok beta restores `user://` at startup but does not write it back, and fails closed for storage enumeration, battery reads, and public file-system writes. Use `storage_set()` / `storage_get()` for saves; see the [usage guide](docs/USAGE.md#file-system).
 - TikTok beta keeps Godot's audio mixer off, so `AudioStreamGenerator`, Stream-mode playback, and bus effects are silent there; play sounds through `MiniGameSDK`'s InnerAudio API.
