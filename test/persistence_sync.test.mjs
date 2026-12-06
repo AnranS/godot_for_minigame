@@ -64,7 +64,13 @@ async function fixture({ host = new Map(), platform = "wechat" } = {}) {
         if (control.stat) control.stat(target);
         if (!host.has(target)) throw isMissing(target);
         const directory = host.get(target) === null;
-        return { stats: { isDirectory: () => directory, isFile: () => !directory } };
+        return {
+          stats: {
+            isDirectory: () => directory,
+            isFile: () => !directory,
+            size: directory ? 0 : host.get(target).byteLength,
+          },
+        };
       });
     },
     readFile(options) {
@@ -426,6 +432,94 @@ await test("an empty ConfigFile can be written without blocking later saves", as
   await restarted.sdk.restorePersistentPaths();
   assert.equal(restarted.virtual.get(empty).byteLength, 0);
   assert.deepEqual([...restarted.virtual.get(slot)], [7, 8, 9]);
+});
+
+await test("restore treats a 0-byte save as empty instead of reading it (#13)", async () => {
+  const f = await fixture();
+  put(f.host, hostPath("/userfs/godot/app_userdata/Game/save.cfg"), []);
+  put(f.host, hostPath("/userfs/godot/app_userdata/Game/slot.tres"), [4, 5]);
+  const reads = [];
+  const original = f.manager.readFile;
+  f.manager.readFile = (options) => {
+    reads.push(options.filePath);
+    // Real-device WeChat returned "" here instead of an empty ArrayBuffer.
+    if (f.host.get(options.filePath).byteLength === 0) options.success({ data: "" });
+    else original(options);
+  };
+  await f.sdk.restorePersistentPaths();
+  assert.equal(f.virtual.get("/userfs/godot/app_userdata/Game/save.cfg").byteLength, 0);
+  assert.deepEqual([...f.virtual.get("/userfs/godot/app_userdata/Game/slot.tres")], [4, 5]);
+  assert.deepEqual(reads, [hostPath("/userfs/godot/app_userdata/Game/slot.tres")],
+    "a file that stat reports as empty must not depend on readFile");
+});
+
+await test("restore accepts \"\" for an empty file when stat reports no size (#13)", async () => {
+  const f = await fixture();
+  put(f.host, hostPath("/userfs/save.cfg"), []);
+  f.manager.stat = (options) => options.success({
+    stats: { isDirectory: () => f.host.get(options.path) === null, isFile: () => f.host.get(options.path) !== null },
+  });
+  f.manager.readFile = (options) => options.success({ data: "" });
+  await f.sdk.restorePersistentPaths();
+  assert.equal(f.virtual.get("/userfs/save.cfg").byteLength, 0);
+});
+
+await test("restore retries non-binary readFile data as base64 and keeps exact bytes (#13)", async () => {
+  const f = await fixture();
+  const bytes = [...Buffer.from("[save]\nname=\"跳跃\"\n", "utf8"), 0xff, 0x00];
+  put(f.host, hostPath("/userfs/save.cfg"), bytes);
+  const calls = [];
+  f.manager.readFile = (options) => {
+    calls.push(options.encoding || "none");
+    const data = Buffer.from(f.host.get(options.filePath));
+    // Without encoding the host decoded the file as text (lossy for 0xff).
+    if (!options.encoding) options.success({ data: data.toString("utf8") });
+    else options.success({ data: data.toString(options.encoding) });
+  };
+  await f.sdk.restorePersistentPaths();
+  assert.deepEqual(calls, ["none", "base64"]);
+  assert.deepEqual([...f.virtual.get("/userfs/save.cfg")], bytes);
+});
+
+await test("restore accepts an ArrayBuffer created in another realm (#13)", async () => {
+  const f = await fixture();
+  put(f.host, hostPath("/userfs/save.cfg"), [1, 2, 3]);
+  f.manager.readFile = (options) => options.success({
+    data: vm.runInNewContext("new Uint8Array([1, 2, 3]).buffer"),
+  });
+  await f.sdk.restorePersistentPaths();
+  assert.deepEqual([...f.virtual.get("/userfs/save.cfg")], [1, 2, 3]);
+});
+
+await test("an unreadable save is skipped, startup continues, and writeback keeps it (#13)", async () => {
+  const f = await fixture();
+  put(f.host, hostPath("/userfs/broken.cfg"), [9, 9, 9]);
+  put(f.host, hostPath("/userfs/good.cfg"), [1]);
+  const original = f.manager.readFile;
+  f.manager.readFile = (options) => {
+    if (options.filePath.endsWith("broken.cfg")) {
+      if (options.encoding) options.fail({ errMsg: "readFile:fail unknown" });
+      else options.success({ data: undefined });
+    } else original(options);
+  };
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    await f.sdk.restorePersistentPaths();
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(f.virtual.has("/userfs/broken.cfg"), false);
+  assert.deepEqual([...f.virtual.get("/userfs/good.cfg")], [1]);
+  assert.ok(warnings.some((line) => line.includes("/userfs/broken.cfg")
+    && line.includes("undefined") && line.includes("stat size 3")), warnings.join("\n"));
+
+  put(f.virtual, "/userfs/good.cfg", [2]);
+  await f.sdk.syncfs();
+  assert.deepEqual([...f.host.get(hostPath("/userfs/broken.cfg"))], [9, 9, 9],
+    "a skipped file must not be deleted by the next writeback");
+  assert.deepEqual([...f.host.get(hostPath("/userfs/good.cfg"))], [2]);
 });
 
 await test("TikTok starts with an empty virtual user directory when no host saves exist", async () => {
